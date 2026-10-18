@@ -1,3 +1,4 @@
+// Modified for BlackBox FX (see CHANGES.md).
 
 
 
@@ -6,6 +7,8 @@
 #include "Log.h"
 #include "IO.h"
 #include <jni.h>
+#include <errno.h>
+#include <sys/prctl.h>
 #include <JniHook/JniHook.h>
 #include <Hook/VMClassLoaderHook.h>
 #include <Hook/UnixFileSystemHook.h>
@@ -171,5 +174,11 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved) {
         return JNI_EVERSION;
     }
     registerMethod(env);
+    // Zygote marks processes of non-debuggable apps as non-dumpable, which makes their
+    // /proc/<pid>/ entries root-owned. Restore dumpable so same-uid tools running in the
+    // box can still see the other virtual apps (process lists, debugging/profiling tools).
+    if (prctl(PR_SET_DUMPABLE, 1, 0, 0, 0) != 0) {
+        ALOGE("PR_SET_DUMPABLE failed: %d", errno);
+    }
     return JNI_VERSION_1_6;
 }

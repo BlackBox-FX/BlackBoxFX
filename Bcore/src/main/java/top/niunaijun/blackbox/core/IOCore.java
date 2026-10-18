@@ -1,3 +1,4 @@
+// Modified for BlackBox FX (see CHANGES.md).
 package top.niunaijun.blackbox.core;
 
 import android.annotation.SuppressLint;
@@ -64,9 +65,11 @@ public class IOCore {
         if (path.contains("/blackbox/")) {
             return path;
         }
+        // Pass-through paths are left unredirected (previously this returned only the matched
+        // prefix, collapsing e.g. /sdcard/Pictures/a.png into /sdcard/Pictures)
         String search = sBlackTree.search(path);
         if (!TextUtils.isEmpty(search))
-            return search;
+            return path;
 
         
         String key = mTrieTree.search(path);
@@ -140,6 +143,9 @@ public class IOCore {
 
                 blackRule.add("/sdcard/Pictures");
                 blackRule.add(String.format("/storage/emulated/%d/Pictures", systemUserId));
+                // Share the real Download folder with guest apps (e.g. so they can open files you downloaded)
+                blackRule.add("/sdcard/Download");
+                blackRule.add(String.format("/storage/emulated/%d/Download", systemUserId));
             }
             if (BlackBoxCore.get().isHideRoot()) {
                 hideRoot(rule);

@@ -1,3 +1,4 @@
+// Modified for BlackBox FX (see CHANGES.md).
 package top.niunaijun.blackbox.core.system.am;
 
 import android.app.ActivityManager;
@@ -166,13 +167,18 @@ public class BActivityManagerService extends IBActivityManagerService.Stub imple
         for (ActivityManager.RunningAppProcessInfo runningProcess : runningAppProcesses) {
             runningProcessMap.put(runningProcess.pid, runningProcess);
         }
-        List<ProcessRecord> packageProcessAsUser = BProcessManagerService.get().getPackageProcessAsUser(callerPackage, userId);
+        // Report every app running in this virtual user, not just the caller's own processes,
+        // so process pickers and task managers can see the other apps in the box.
+        List<ProcessRecord> userProcesses = BProcessManagerService.get().getProcessesAsUser(userId);
 
         RunningAppProcessInfo appProcessInfo = new RunningAppProcessInfo();
-        for (ProcessRecord processRecord : packageProcessAsUser) {
+        for (ProcessRecord processRecord : userProcesses) {
             ActivityManager.RunningAppProcessInfo runningAppProcessInfo = runningProcessMap.get(processRecord.pid);
             if (runningAppProcessInfo != null) {
                 runningAppProcessInfo.processName = processRecord.processName;
+                if (processRecord.info != null) {
+                    runningAppProcessInfo.pkgList = new String[]{processRecord.info.packageName};
+                }
                 appProcessInfo.mAppProcessInfoList.add(runningAppProcessInfo);
             }
         }

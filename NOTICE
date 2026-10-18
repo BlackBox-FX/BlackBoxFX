@@ -1,0 +1,26 @@
+BlackBox FX
+Copyright 2026 the BlackBox FX contributors
+
+This product is a modified version of NewBlackbox
+(https://github.com/ALEX5402/NewBlackbox), licensed under the Apache License 2.0,
+which is based on BlackBox (Copyright 2022 BlackBox, niunaijun).
+The modifications are described in CHANGES.md; modified files carry a notice saying so.
+
+This product includes third-party software:
+
+  Dobby - native function hooking (prebuilt: Bcore/src/main/cpp/Dobby)
+    https://github.com/jmpews/Dobby - Apache License 2.0
+
+  xDL - dynamic symbol lookup (Bcore/src/main/cpp/xdl)
+    https://github.com/hexhacking/xDL - MIT License
+
+  JUnit (Bcore/src/main/assets/junit.jar)
+    https://junit.org - Common Public License 1.0 / Eclipse Public License 1.0
+
+  StateView, CatLoadingView, FloatingView (prebuilt AARs in app/libs), carried over
+  unchanged from NewBlackbox; see the respective upstream projects for their licences.
+
+  AndroidX / Jetpack, Kotlin and other Gradle dependencies are fetched at build time and
+  are covered by their own licences (mostly Apache License 2.0).
+
+No game code or game assets are included in this repository or its releases.

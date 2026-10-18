@@ -1,3 +1,4 @@
+# Modified for BlackBox FX (see CHANGES.md).
 *.iml
 *.idea
 .gradle
@@ -22,3 +23,5 @@
 .cxx
 local.properties
 /app/release/
+
+/dist/

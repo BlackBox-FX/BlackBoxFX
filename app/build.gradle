@@ -1,3 +1,4 @@
+// Modified for BlackBox FX (see CHANGES.md).
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.jetbrains.kotlin.android)
@@ -9,7 +10,8 @@ android {
     compileSdk rootProject.ext.compileSdkVersion
     ndkVersion = "29.0.13846066"
     defaultConfig {
-        applicationId "top.niunaijun.blackbox"
+        // Separate package so the shader build installs alongside the shareable GG build
+        applicationId "top.niunaijun.blackbox.fx"
         minSdk rootProject.ext.minSdk
         targetSdk rootProject.ext.targetSdkVersion
         versionCode rootProject.ext.versionCode

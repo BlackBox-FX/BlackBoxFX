@@ -1,0 +1,308 @@
+#include "Common.h"
+#include "DefaultShaders.h"
+
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/prctl.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <set>
+
+#include "Dobby/dobby.h"
+
+namespace fx {
+
+Config &config() {
+    static Config instance;
+    return instance;
+}
+
+std::string path(const std::string &name) {
+    return std::string(kDir) + "/" + name;
+}
+
+std::string currentPreset() {
+    std::lock_guard<std::mutex> g(config().lock);
+    return config().preset;
+}
+
+void setPreset(const std::string &name) {
+    {
+        std::lock_guard<std::mutex> g(config().lock);
+        config().preset = name;
+    }
+    config().generation++;
+}
+
+std::string currentLut() {
+    std::lock_guard<std::mutex> g(config().lock);
+    return config().lut;
+}
+
+double nowSec() {
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+bool threadNameIs(const char *name) {
+    char current[17] = {0};
+    prctl(PR_GET_NAME, current, 0, 0, 0);
+    return strcmp(current, name) == 0;
+}
+
+bool isUnityThread() {
+    char name[17] = {0};
+    prctl(PR_GET_NAME, name, 0, 0, 0);
+    return strncmp(name, "Unity", 5) == 0;
+}
+
+bool readFile(const std::string &file, std::string &out) {
+    int fd = open(file.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    out.clear();
+    char buf[8192];
+    ssize_t n;
+    while ((n = read(fd, buf, sizeof(buf))) > 0) out.append(buf, n);
+    close(fd);
+    return true;
+}
+
+void writeFile(const std::string &file, const std::string &content) {
+    int fd = open(file.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return;
+    write(fd, content.data(), content.size());
+    close(fd);
+}
+
+// Millisecond resolution so quick successive edits (menu sliders) are all noticed.
+long mtimeOf(const std::string &file) {
+    struct stat st{};
+    if (stat(file.c_str(), &st) != 0) return -1;
+    return (long) st.st_mtim.tv_sec * 1000L + st.st_mtim.tv_nsec / 1000000L;
+}
+
+void *findSymbol(const char *library, const char *name) {
+    void *handle = dlopen(library, RTLD_NOW | RTLD_NOLOAD);
+    if (handle == nullptr) handle = dlopen(library, RTLD_NOW);
+    return handle ? dlsym(handle, name) : nullptr;
+}
+
+bool hookFunction(void *address, void *replacement, void **orig, const char *what) {
+    static std::mutex hookLock;
+    static std::set<void *> hooked;
+    if (address == nullptr) return false;
+    std::lock_guard<std::mutex> g(hookLock);
+    if (hooked.count(address)) return false;
+    if (DobbyHook(address, replacement, orig) != 0) {
+        LOGE("failed to hook %s at %p", what, address);
+        return false;
+    }
+    hooked.insert(address);
+    LOGI("hooked %s at %p", what, address);
+    return true;
+}
+
+namespace {
+
+std::string trim(const std::string &s) {
+    size_t b = s.find_first_not_of(" \t\r\n");
+    if (b == std::string::npos) return "";
+    size_t e = s.find_last_not_of(" \t\r\n");
+    return s.substr(b, e - b + 1);
+}
+
+bool parseBool(const std::string &v) {
+    return v == "1" || v == "true" || v == "on" || v == "yes";
+}
+
+// Procedural 3D LUT in .cube format so a couple of grades ship without image files.
+std::string makeCube(const char *title, int size, void (*grade)(float &, float &, float &)) {
+    std::string out = std::string("TITLE \"") + title + "\"\nLUT_3D_SIZE " + std::to_string(size) + "\n";
+    char line[64];
+    for (int b = 0; b < size; b++) {
+        for (int g = 0; g < size; g++) {
+            for (int r = 0; r < size; r++) {
+                float R = r / float(size - 1), G = g / float(size - 1), B = b / float(size - 1);
+                grade(R, G, B);
+                snprintf(line, sizeof(line), "%.5f %.5f %.5f\n",
+                         fminf(fmaxf(R, 0.f), 1.f), fminf(fmaxf(G, 0.f), 1.f), fminf(fmaxf(B, 0.f), 1.f));
+                out += line;
+            }
+        }
+    }
+    return out;
+}
+
+float filmCurve(float x) {
+    // soft toe and shoulder
+    float t = x * x * (3.0f - 2.0f * x);
+    return x + (t - x) * 0.35f;
+}
+
+void gradeWarmFilm(float &r, float &g, float &b) {
+    r = filmCurve(r) * 1.04f + 0.01f;
+    g = filmCurve(g) * 1.00f + 0.005f;
+    b = filmCurve(b) * 0.92f + 0.02f;   // lifted, slightly warm blacks
+    float l = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+    r = l + (r - l) * 1.08f;
+    g = l + (g - l) * 1.08f;
+    b = l + (b - l) * 1.08f;
+}
+
+void gradeTealOrange(float &r, float &g, float &b) {
+    float l = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+    float shadow = 1.0f - fminf(l * 1.6f, 1.0f);
+    float highlight = fmaxf(l * 1.6f - 0.6f, 0.0f);
+    r += -0.05f * shadow + 0.07f * highlight;
+    g += 0.01f * shadow + 0.02f * highlight;
+    b += 0.07f * shadow - 0.06f * highlight;
+    r = filmCurve(r);
+    g = filmCurve(g);
+    b = filmCurve(b);
+}
+
+}  // namespace
+
+int effectiveFps() {
+    int fps = config().targetFps.load();
+    int level = config().thermalGuard ? config().thermalLevel.load() : 0;
+    int cap = level >= 2 ? 30 : level == 1 ? 45 : 0;
+    if (cap == 0) return fps;
+    return fps <= 0 ? cap : std::min(fps, cap);
+}
+
+std::map<std::string, float> parseConstFloats(const std::string &source) {
+    std::map<std::string, float> values;
+    size_t pos = 0;
+    while ((pos = source.find("const float", pos)) != std::string::npos) {
+        size_t lineEnd = source.find('\n', pos);
+        std::string line = source.substr(pos, lineEnd == std::string::npos ? std::string::npos : lineEnd - pos);
+        pos += 11;
+        char name[64];
+        float value;
+        if (sscanf(line.c_str(), "const float %63[A-Za-z0-9_] = %f", name, &value) == 2) values[name] = value;
+    }
+    return values;
+}
+
+// Replaces the values of matching `const float` declarations, keeping everything else.
+std::string applyConstFloats(std::string source, const std::map<std::string, float> &values) {
+    for (const auto &kv : values) {
+        std::string decl = "const float " + kv.first;
+        size_t pos = source.find(decl);
+        while (pos != std::string::npos) {
+            size_t after = pos + decl.size();
+            // whole-name match only (AO vs AO_RADIUS)
+            if (after < source.size() && (isalnum((unsigned char) source[after]) || source[after] == '_')) {
+                pos = source.find(decl, after);
+                continue;
+            }
+            size_t eq = source.find('=', after);
+            size_t semi = source.find(';', eq);
+            if (eq == std::string::npos || semi == std::string::npos) break;
+            char buf[32];
+            snprintf(buf, sizeof(buf), " %g", kv.second);
+            std::string num = buf;
+            if (num.find('.') == std::string::npos && num.find('e') == std::string::npos) num += ".0";
+            source.replace(eq + 1, semi - eq - 1, num);
+            break;
+        }
+    }
+    return source;
+}
+
+void loadConfig() {
+    std::string text;
+    if (!readFile(path("config.txt"), text)) return;
+    Config &c = config();
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t end = text.find('\n', pos);
+        if (end == std::string::npos) end = text.size();
+        std::string line = trim(text.substr(pos, end - pos));
+        pos = end + 1;
+        if (line.empty() || line[0] == '#') continue;
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string key = trim(line.substr(0, eq));
+        std::string v = trim(line.substr(eq + 1));
+        float f = (float) atof(v.c_str());
+        int i = atoi(v.c_str());
+        if (key == "enabled") c.enabled = parseBool(v);
+        else if (key == "mipmaps") c.mipmaps = parseBool(v);
+        else if (key == "bloom") c.bloom = parseBool(v);
+        else if (key == "bloom_threshold") c.bloomThreshold = f;
+        else if (key == "bloom_radius") c.bloomRadius = f;
+        else if (key == "lut_strength") c.lutStrength = f;
+        else if (key == "hud_exclude") c.hudExclude = parseBool(v);
+        else if (key == "depth_effects") c.depthEffects = parseBool(v);
+        else if (key == "camera_near") c.cameraNear = f;
+        else if (key == "camera_far") c.cameraFar = f;
+        else if (key == "stats") c.stats = parseBool(v);
+        else if (key == "color_depth") c.colorDepth = i;
+        else if (key == "msaa") c.msaa = i;
+        else if (key == "anisotropy") c.anisotropy = i;
+        else if (key == "trilinear") c.trilinear = parseBool(v);
+        else if (key == "unity_tweaks") c.unityTweaks = parseBool(v);
+        else if (key == "target_fps") c.targetFps = i;
+        else if (key == "shadow_distance") c.shadowDistance = f;
+        else if (key == "shadow_resolution") c.shadowResolution = i;
+        else if (key == "shadow_cascades") c.shadowCascades = i;
+        else if (key == "lod_bias") c.lodBias = f;
+        else if (key == "pixel_lights") c.pixelLights = i;
+        else if (key == "texture_limit") c.textureLimit = i;
+        else if (key == "thermal_guard") c.thermalGuard = parseBool(v);
+        else if (key == "thermal_limit") c.thermalLimit = f;
+        else if (key == "preset" && !v.empty()) {
+            std::lock_guard<std::mutex> g(c.lock);
+            c.preset = v;
+        } else if (key == "lut") {
+            std::lock_guard<std::mutex> g(c.lock);
+            c.lut = v;
+        }
+    }
+    c.generation++;
+}
+
+void installDefaults() {
+    mkdir("/sdcard/Download", 0775);
+    mkdir(kDir, 0775);
+    for (const auto &p : kDefaultPresets) {
+        std::string file = path(std::string(p.name) + ".frag");
+        std::string existing;
+        if (!readFile(file, existing)) {
+            writeFile(file, p.source);
+        } else if (existing.find(SHADERFX_PRESET_TAG) == std::string::npos &&
+                   existing.find("#version") == std::string::npos) {
+            // Bundled preset from an older ShaderFx: keep a backup and install the new version,
+            // carrying over the values the user tuned.
+            writeFile(file + ".bak", existing);
+            writeFile(file, applyConstFloats(p.source, parseConstFloats(existing)));
+            LOGI("upgraded preset %s (tuned values kept)", p.name);
+        }
+    }
+    if (mtimeOf(path("warm_film.cube")) < 0) {
+        writeFile(path("warm_film.cube"), makeCube("ShaderFx warm film", 17, gradeWarmFilm));
+    }
+    if (mtimeOf(path("teal_orange.cube")) < 0) {
+        writeFile(path("teal_orange.cube"), makeCube("ShaderFx teal orange", 17, gradeTealOrange));
+    }
+    // Write the config when missing, or upgrade one from the first ShaderFx version
+    // (which had no rendering-upgrade keys).
+    std::string existing;
+    if (!readFile(path("config.txt"), existing) || existing.find("color_depth") == std::string::npos) {
+        writeFile(path("config.txt"), kDefaultConfig);
+    }
+    writeFile(path("README.txt"), kReadme);
+}
+
+}  // namespace fx

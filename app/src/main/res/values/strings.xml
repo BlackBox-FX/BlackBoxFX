@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Modified for BlackBox FX (see CHANGES.md). -->
 <resources>
-    <string name="app_name">BlackBox</string>
+    <string name="app_name">BlackBox FX</string>
     <string name="choose">Choose</string>
     <string name="choose_app">Choose App</string>
     <string name="installed_app">Installed App</string>

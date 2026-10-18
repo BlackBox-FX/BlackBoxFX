@@ -1,3 +1,4 @@
+// Modified for BlackBox FX (see CHANGES.md).
 package top.niunaijun.blackbox.core.system;
 
 import android.app.ActivityManager;
@@ -258,6 +259,18 @@ public class BProcessManagerService implements ISystemService {
                 return new ArrayList<>();
             return new ArrayList<>(process.values());
         }
+    }
+
+    public List<ProcessRecord> getProcessesAsUser(int userId) {
+        List<ProcessRecord> result = new ArrayList<>();
+        synchronized (mPidsSelfLocked) {
+            for (ProcessRecord processRecord : mPidsSelfLocked) {
+                if (processRecord.userId == userId) {
+                    result.add(processRecord);
+                }
+            }
+        }
+        return result;
     }
 
     public int getBUidByPidOrPackageName(int pid, String packageName) {

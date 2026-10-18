@@ -1,3 +1,4 @@
+// Modified for BlackBox FX (see CHANGES.md).
 package top.niunaijun.blackbox.fake.service;
 
 import android.content.ComponentName;
@@ -43,7 +44,13 @@ public class ActivityManagerCommonProxy {
             }
             if (ComponentUtils.isRequestInstall(intent)) {
                 File file = FileProviderHandler.convertFile(BActivityThread.getApplication(), intent.getData());
-                
+                File tempCopy = null;
+                if (file == null) {
+                    // some apps serve the APK from their own custom provider
+                    tempCopy = FileProviderHandler.copyUriToTempFile(BActivityThread.getApplication(), intent.getData(), ".apk");
+                    file = tempCopy;
+                }
+
                 
                 if (file != null && file.exists()) {
                     try {
@@ -62,7 +69,15 @@ public class ActivityManagerCommonProxy {
                     }
                 }
                 
-                if (BlackBoxCore.get().requestInstallPackage(file, BActivityThread.getUserId())) {
+                boolean installed;
+                try {
+                    installed = BlackBoxCore.get().requestInstallPackage(file, BActivityThread.getUserId());
+                } finally {
+                    if (tempCopy != null) {
+                        tempCopy.delete();
+                    }
+                }
+                if (installed) {
                     return 0;
                 }
                 intent.setData(FileProviderHandler.convertFileUri(BActivityThread.getApplication(), intent.getData()));

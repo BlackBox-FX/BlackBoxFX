@@ -1,3 +1,4 @@
+// Modified for BlackBox FX (see CHANGES.md).
 package top.niunaijun.blackboxa.view.main
 
 import android.app.Application
@@ -280,12 +281,21 @@ class BlackBoxLoader {
                                             Log.w(TAG, "requestInstallPackage: file is null")
                                             return false
                                         }
-                                        val packageInfo =
-                                                context.packageManager.getPackageArchiveInfo(
-                                                        file.absolutePath,
-                                                        0
-                                                )
-                                        false
+                                        // Install APKs requested by guest apps (e.g. an app re-installing itself under a new name)
+                                        // randomized-package installer) into the virtual space
+                                        // instead of handing them to the real system installer.
+                                        val result = BlackBoxCore.get().installPackageAsUser(file, userId)
+                                        val message = if (result.success) {
+                                            Log.d(TAG, "requestInstallPackage: installed ${result.packageName} for user $userId")
+                                            "Installed ${result.packageName} in BlackBox"
+                                        } else {
+                                            Log.w(TAG, "requestInstallPackage: install failed: ${result.msg}")
+                                            "BlackBox install failed: ${result.msg}"
+                                        }
+                                        android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                            android.widget.Toast.makeText(context, message, android.widget.Toast.LENGTH_LONG).show()
+                                        }
+                                        result.success
                                     } catch (e: Exception) {
                                         Log.e(TAG, "Error in requestInstallPackage: ${e.message}")
                                         false

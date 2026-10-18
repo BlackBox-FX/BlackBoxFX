@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Modified for BlackBox FX (see CHANGES.md). -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
@@ -22,7 +23,13 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.BlackBox"
         android:enableOnBackInvokedCallback="true"
+        android:largeHeap="true"
+        android:appCategory="game"
+        android:isGame="true"
         tools:targetApi="n">
+        <meta-data
+            android:name="android.game_mode_config"
+            android:resource="@xml/game_mode_config" />
         <activity
             android:name=".view.fake.FollowMyLocationOverlay"
             android:exported="false" />

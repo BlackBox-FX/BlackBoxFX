@@ -1,3 +1,4 @@
+# Modified for BlackBox FX (see CHANGES.md).
 # Add project specific ProGuard rules here.
 # You can control the set of applied configuration files using the
 # proguardFiles setting in build.gradle.
@@ -25,6 +26,8 @@
 -keep class mirror.** {*; }
 -keep class android.** {*; }
 -keep class com.android.** {*; }
+# WorkManagerProxy looks these up by name via reflection
+-keep class androidx.work.** {*; }
 
 -keep class top.niunaijun.blackreflection.** {*; }
 -keep @top.niunaijun.blackreflection.annotation.BClass class * {*;}

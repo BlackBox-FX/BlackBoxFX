@@ -1,3 +1,4 @@
+// Modified for BlackBox FX (see CHANGES.md).
 package top.niunaijun.blackbox.utils;
 
 import android.content.ComponentName;
@@ -16,7 +17,19 @@ import static android.content.pm.ActivityInfo.LAUNCH_SINGLE_INSTANCE;
 public class ComponentUtils {
 
     public static boolean isRequestInstall(Intent intent) {
-        return "application/vnd.android.package-archive".equals(intent.getType());
+        if ("application/vnd.android.package-archive".equals(intent.getType())) {
+            return true;
+        }
+        String action = intent.getAction();
+        if (Intent.ACTION_INSTALL_PACKAGE.equals(action)) {
+            return true;
+        }
+        // Some apps send ACTION_VIEW with only a file/content uri ending in .apk
+        if (Intent.ACTION_VIEW.equals(action) && intent.getData() != null) {
+            String path = intent.getData().getPath();
+            return path != null && path.toLowerCase(java.util.Locale.ROOT).endsWith(".apk");
+        }
+        return false;
     }
 
     public static boolean isSelf(Intent intent) {
