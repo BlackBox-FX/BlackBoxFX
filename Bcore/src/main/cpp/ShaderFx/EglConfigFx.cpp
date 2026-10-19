@@ -1,10 +1,3 @@
-// Items 1 + 3: 32-bit colour and MSAA for the game's window surface.
-//
-// Unity picks a 16-bit (RGB565) EGL config without multisampling. When a Unity thread
-// creates its context or surfaces, we substitute an equivalent config (same depth/stencil
-// and API support) with 8-bit colour channels and the requested MSAA sample count. The
-// context and every surface it is used with get the same substitute, so they stay
-// compatible.
 #include "Common.h"
 
 #include <EGL/egl.h>
@@ -20,7 +13,7 @@ EGLSurface (*orig_eglCreateWindowSurface)(EGLDisplay, EGLConfig, EGLNativeWindow
 EGLSurface (*orig_eglCreatePbufferSurface)(EGLDisplay, EGLConfig, const EGLint *) = nullptr;
 
 std::mutex gLock;
-std::map<EGLConfig, EGLConfig> gReplacement;  // original -> substitute (may map to itself)
+std::map<EGLConfig, EGLConfig> gReplacement;
 
 EGLint attrib(EGLDisplay d, EGLConfig c, EGLint name) {
     EGLint v = 0;
@@ -57,8 +50,6 @@ EGLConfig findReplacement(EGLDisplay display, EGLConfig original) {
         LOGW("no %d-bit/%dx config available, keeping the game's config", wantColor ? 32 : 16, targetSamples);
         return original;
     }
-    // Prefer an exact match: opaque 8:8:8 (no alpha, so the window stays opaque),
-    // same depth/stencil, requested sample count.
     EGLConfig best = nullptr;
     int bestScore = -1;
     for (EGLint i = 0; i < count; i++) {
@@ -94,7 +85,6 @@ EGLConfig replacementFor(EGLDisplay display, EGLConfig original) {
     return replacement;
 }
 
-// Only touch configs used by Unity; the app's own UI renderer keeps its settings.
 EGLConfig maybeReplace(EGLDisplay display, EGLConfig config) {
     return isUnityThread() ? replacementFor(display, config) : config;
 }
@@ -118,7 +108,7 @@ EGLSurface my_eglCreatePbufferSurface(EGLDisplay d, EGLConfig c, const EGLint *a
     return orig_eglCreatePbufferSurface(d, maybeReplace(d, c), attribs);
 }
 
-}  // namespace
+}
 
 void installEglConfigHooks() {
     if (config().colorDepth < 24 && config().msaa <= 1) {
@@ -133,4 +123,4 @@ void installEglConfigHooks() {
                  (void **) &orig_eglCreatePbufferSurface, "eglCreatePbufferSurface");
 }
 
-}  // namespace fx
+}

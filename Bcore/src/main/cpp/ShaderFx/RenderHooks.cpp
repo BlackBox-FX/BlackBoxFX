@@ -1,18 +1,11 @@
-// Items 5 + 8: scene depth capture and HUD exclusion.
-//
-// HUD: Unity's UI shaders (uGUI and TextMeshPro) all declare a "_ClipRect" uniform. When a
-// Unity render thread first switches to such a program while drawing to the window, the 3D
-// scene is complete, so the post-processing pass runs right then - before the HUD is drawn
-// on top. If no UI program shows up in a frame, the pass falls back to running at swap.
-//
-// Depth: the window's depth buffer still holds the scene at that point. It is also grabbed
-// just before Unity invalidates (discards) it at the end of the frame, whichever is first.
 #include "Common.h"
 
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
 #include <GLES2/gl2ext.h>
 
+#include <cstdio>
+#include <cstring>
 #include <vector>
 
 namespace fx {
@@ -21,24 +14,130 @@ namespace {
 void (*orig_glUseProgram)(GLuint) = nullptr;
 void (*orig_glInvalidateFramebuffer)(GLenum, GLsizei, const GLenum *) = nullptr;
 void (*orig_glDiscardFramebufferEXT)(GLenum, GLsizei, const GLenum *) = nullptr;
-void *gSpare[8];
+void *gSpare[32];
 
-// Per render thread: which programs are UI (index = program id). 0 unknown, 1 UI, 2 not UI.
-thread_local std::vector<signed char> tProgramKind;
-thread_local EGLContext tKindContext = EGL_NO_CONTEXT;
+void (*orig_glUniform4fv)(GLint, GLsizei, const GLfloat *) = nullptr;
+
+thread_local GLuint tCurrentProgram = 0;
 thread_local bool tInHook = false;
+
+void (*orig_glBindFramebuffer)(GLenum, GLuint) = nullptr;
+void (*orig_glClear)(GLbitfield) = nullptr;
+void (*orig_glDrawElements)(GLenum, GLsizei, GLenum, const void *) = nullptr;
+void (*orig_glDrawArrays)(GLenum, GLint, GLsizei) = nullptr;
+void (*orig_glDrawElementsInstanced)(GLenum, GLsizei, GLenum, const void *, GLsizei) = nullptr;
+void (*orig_glDrawRangeElements)(GLenum, GLuint, GLuint, GLsizei, GLenum, const void *) = nullptr;
+
+constexpr int kMaxTrackedFbo = 64;
+constexpr int kSceneDrawsForSnapshot = 8;
+thread_local int tDrawsSinceClear[kMaxTrackedFbo];
+thread_local GLuint tDrawFbo = 0;
+
+int slot(GLuint fbo) { return fbo < kMaxTrackedFbo ? (int) fbo : kMaxTrackedFbo - 1; }
+
+void countDraw() {
+    if (tInHook || tCurrentProgram == 0) return;
+    tDrawsSinceClear[slot(tDrawFbo)]++;
+}
+
+void my_glBindFramebuffer(GLenum target, GLuint fbo) {
+    if (target == GL_FRAMEBUFFER || target == GL_DRAW_FRAMEBUFFER) tDrawFbo = fbo;
+    orig_glBindFramebuffer(target, fbo);
+}
+
+void my_glClear(GLbitfield mask) {
+    if (!tInHook && tCurrentProgram != 0 && (mask & GL_DEPTH_BUFFER_BIT)) {
+        int s = slot(tDrawFbo);
+        if (tDrawsSinceClear[s] >= kSceneDrawsForSnapshot && config().depthEffects) {
+            tInHook = true;
+            captureDepthBeforeClear((int) tDrawFbo, tDrawsSinceClear[s]);
+            tInHook = false;
+        }
+        tDrawsSinceClear[s] = 0;
+    }
+    orig_glClear(mask);
+}
+
+void my_glDrawElements(GLenum mode, GLsizei count, GLenum type, const void *indices) {
+    countDraw();
+    orig_glDrawElements(mode, count, type, indices);
+}
+
+void my_glDrawArrays(GLenum mode, GLint first, GLsizei count) {
+    countDraw();
+    orig_glDrawArrays(mode, first, count);
+}
+
+void my_glDrawElementsInstanced(GLenum mode, GLsizei count, GLenum type, const void *indices, GLsizei n) {
+    countDraw();
+    orig_glDrawElementsInstanced(mode, count, type, indices, n);
+}
+
+void my_glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void *indices) {
+    countDraw();
+    orig_glDrawRangeElements(mode, start, end, count, type, indices);
+}
+
+struct ProgramInfo {
+    signed char kind = 0;
+    bool projChecked = false;
+    GLint projLoc = -1;
+};
+thread_local std::vector<ProgramInfo> tPrograms;
+thread_local EGLContext tKindContext = EGL_NO_CONTEXT;
 std::atomic<int> gUiProgramsSeen{0};
 
-bool isUiProgram(GLuint program) {
+ProgramInfo &programInfo(GLuint program) {
     EGLContext ctx = eglGetCurrentContext();
     if (ctx != tKindContext) {
-        tProgramKind.clear();
+        tPrograms.clear();
         tKindContext = ctx;
     }
-    if (program >= tProgramKind.size()) tProgramKind.resize(program + 64, 0);
-    signed char &kind = tProgramKind[program];
+    if (program >= tPrograms.size()) tPrograms.resize(program + 64);
+    return tPrograms[program];
+}
+
+void trackProgram(GLuint program) {
+    tCurrentProgram = program;
+    ProgramInfo &info = programInfo(program);
+    if (!info.projChecked) {
+        info.projChecked = true;
+        info.projLoc = glGetUniformLocation(program, "_ProjectionParams");
+        while (glGetError() != GL_NO_ERROR) {}
+    }
+}
+
+thread_local int tClipLogs = 0;
+
+void noteClipPlanes(float nearPlane, float farPlane) {
+    if (!(nearPlane > 0.0f) || !(farPlane > nearPlane)) return;
+    GLint fbo = 0;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fbo);
+    Config &c = config();
+    float oldNear = c.sceneNear.load(), oldFar = c.sceneFar.load();
+    bool changed = std::fabs(nearPlane - oldNear) > 0.001f * nearPlane || std::fabs(farPlane - oldFar) > 0.001f * farPlane;
+    if (!changed && c.sceneFbo.load() == fbo) return;
+    c.sceneNear = nearPlane;
+    c.sceneFar = farPlane;
+    c.sceneFbo = fbo;
+    if (changed && tClipLogs < 40) {
+        tClipLogs++;
+        LOGI("game camera clip planes: near %.3f far %.1f (fbo %d)", nearPlane, farPlane, fbo);
+    }
+}
+
+void my_glUniform4fv(GLint location, GLsizei count, const GLfloat *value) {
+    if (tCurrentProgram != 0 && !tInHook && location >= 0 && value && count >= 1 &&
+        tCurrentProgram < tPrograms.size()) {
+        const ProgramInfo &info = tPrograms[tCurrentProgram];
+        if (info.projLoc == location) noteClipPlanes(value[1], value[2]);
+    }
+    orig_glUniform4fv(location, count, value);
+}
+
+bool isUiProgram(GLuint program) {
+    signed char &kind = programInfo(program).kind;
     if (kind == 0) {
-        // Covers plain uniforms and members of uniform blocks.
         const GLchar *names[] = {"_ClipRect"};
         GLuint index = GL_INVALID_INDEX;
         glGetUniformIndices(program, 1, names, &index);
@@ -61,9 +160,6 @@ bool drawingToWindow() {
 
 thread_local int tSplitLogs = 0;
 
-// A UI shader is about to be used. If it draws into the window or into a render target
-// that covers most of the screen (Unity's main camera target), the 3D scene in it is done:
-// run the effect on that target now, before the HUD goes on top.
 void onUiProgram() {
     GLint fbo = 0, vp[4] = {0, 0, 0, 0};
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fbo);
@@ -88,9 +184,10 @@ void onUiProgram() {
 }
 
 void my_glUseProgram(GLuint program) {
-    if (!tInHook && program != 0 && config().enabled && config().hudExclude && isUnityThread()) {
+    if (!tInHook && program != 0 && config().enabled && isUnityThread()) {
         tInHook = true;
-        if (isUiProgram(program)) onUiProgram();
+        trackProgram(program);
+        if (config().hudExclude && isUiProgram(program)) onUiProgram();
         tInHook = false;
     }
     orig_glUseProgram(program);
@@ -138,9 +235,16 @@ void hookAll(const char *name, void *replacement, void **orig, int &spare) {
     }
 }
 
-}  // namespace
+}
 
-// Lets the core skip its own hooks while it issues GL calls.
+int drawsSinceDepthClear(int fbo) {
+    return fbo < 0 ? 0 : tDrawsSinceClear[slot((GLuint) fbo)];
+}
+
+void renderHooksEndFrame() {
+    memset(tDrawsSinceClear, 0, sizeof(tDrawsSinceClear));
+}
+
 bool renderHooksBusy() { return tInHook; }
 void setRenderHooksBusy(bool busy) { tInHook = busy; }
 
@@ -151,6 +255,14 @@ void installRenderHooks() {
             (void **) &orig_glInvalidateFramebuffer, spare);
     hookAll("glDiscardFramebufferEXT", (void *) my_glDiscardFramebufferEXT,
             (void **) &orig_glDiscardFramebufferEXT, spare);
+    hookAll("glUniform4fv", (void *) my_glUniform4fv, (void **) &orig_glUniform4fv, spare);
+    hookAll("glBindFramebuffer", (void *) my_glBindFramebuffer, (void **) &orig_glBindFramebuffer, spare);
+    hookAll("glClear", (void *) my_glClear, (void **) &orig_glClear, spare);
+    hookAll("glDrawElements", (void *) my_glDrawElements, (void **) &orig_glDrawElements, spare);
+    hookAll("glDrawArrays", (void *) my_glDrawArrays, (void **) &orig_glDrawArrays, spare);
+    hookAll("glDrawElementsInstanced", (void *) my_glDrawElementsInstanced,
+            (void **) &orig_glDrawElementsInstanced, spare);
+    hookAll("glDrawRangeElements", (void *) my_glDrawRangeElements, (void **) &orig_glDrawRangeElements, spare);
 }
 
-}  // namespace fx
+}

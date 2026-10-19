@@ -1,12 +1,3 @@
-// Items 1 + 3 for Unity's own scene render target.
-//
-// Unity draws the 3D scene into a screen-sized render target (not the window), so the
-// window-level upgrades in EglConfigFx don't reach it:
-//  - 32-bit colour: screen-sized RGB565 colour targets are allocated as RGB8 instead.
-//  - MSAA: screen-sized colour textures are attached with
-//    EXT_multisampled_render_to_texture (on-chip multisampling with implicit resolve, very
-//    cheap on Adreno); the framebuffer's depth gets the same sample count.
-// After every change the framebuffer must still be complete, otherwise it is reverted.
 #include "Common.h"
 
 #include <EGL/egl.h>
@@ -33,8 +24,8 @@ PFNGLFRAMEBUFFERTEXTURE2DMULTISAMPLEEXTPROC pFramebufferTexture2DMultisample = n
 PFNGLRENDERBUFFERSTORAGEMULTISAMPLEEXTPROC pRenderbufferStorageMultisample = nullptr;
 
 std::mutex gLock;
-std::set<GLuint> gScreenColorTextures;  // screen-sized colour textures (candidates for MSAA)
-std::set<GLuint> gMsaaFbos;             // framebuffers we switched to multisampling
+std::set<GLuint> gScreenColorTextures;
+std::set<GLuint> gMsaaFbos;
 bool gMsaaUnsupported = false;
 int gLogs = 0;
 
@@ -89,7 +80,6 @@ GLuint boundTexture2D() {
     return (GLuint) t;
 }
 
-// ---- 32-bit colour
 
 void my_glTexStorage2D(GLenum target, GLsizei levels, GLenum internal, GLsizei w, GLsizei h) {
     if (target == GL_TEXTURE_2D && active() && screenSized(w, h)) {
@@ -132,7 +122,6 @@ void my_glRenderbufferStorage(GLenum target, GLenum internal, GLsizei w, GLsizei
     orig_glRenderbufferStorage(target, internal, w, h);
 }
 
-// ---- MSAA
 
 GLuint boundFbo(GLenum target) {
     GLint f = 0;
@@ -140,7 +129,6 @@ GLuint boundFbo(GLenum target) {
     return (GLuint) f;
 }
 
-// Gives the framebuffer's depth/stencil attachment the same sample count as its colour.
 bool multisampleDepth(GLenum target, int samples) {
     GLenum points[] = {GL_DEPTH_STENCIL_ATTACHMENT, GL_DEPTH_ATTACHMENT};
     for (GLenum point : points) {
@@ -169,7 +157,7 @@ bool multisampleDepth(GLenum target, int samples) {
     return true;
 }
 
-std::set<GLuint> gNoMsaaTextures;  // colour textures where MSAA didn't work out
+std::set<GLuint> gNoMsaaTextures;
 
 bool isDepthOrStencil(GLenum attachment) {
     return attachment == GL_DEPTH_ATTACHMENT || attachment == GL_DEPTH_STENCIL_ATTACHMENT ||
@@ -177,12 +165,9 @@ bool isDepthOrStencil(GLenum attachment) {
 }
 
 bool statusOk(GLenum status) {
-    // "Missing attachment" just means Unity hasn't attached everything yet.
     return status == GL_FRAMEBUFFER_COMPLETE || status == GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT;
 }
 
-// Puts every attachment of the bound framebuffer back to single-sample and stops using MSAA
-// for its colour texture.
 void revertFramebuffer(GLenum target, const char *why) {
     GLuint fbo = boundFbo(target);
     GLint colorType = GL_NONE, colorName = 0;
@@ -238,14 +223,12 @@ void my_glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarge
         return;
     }
     if (msaaFbo && samples > 1 && isDepthOrStencil(attachment)) {
-        // Depth/stencil textures must match the colour's sample count.
         pFramebufferTexture2DMultisample(target, attachment, textarget, texture, level, samples);
         LOGI("scene MSAA: depth texture %u attached multisampled on fbo %u", texture, fbo);
         verifyOrRevert(target, "depth texture attach");
         return;
     }
     if (msaaFbo && attachment == GL_COLOR_ATTACHMENT0) {
-        // A different colour target is attached to this framebuffer: back to normal.
         orig_glFramebufferTexture2D(target, attachment, textarget, texture, level);
         multisampleDepth(target, 0);
         std::lock_guard<std::mutex> g(gLock);
@@ -281,9 +264,8 @@ void hookAll(const char *name, void *replacement, void **orig, int &spare) {
     }
 }
 
-}  // namespace
+}
 
-// Safety net: called when a framebuffer turns out to be unusable during rendering.
 bool repairFramebuffer(int fbo) {
     {
         std::lock_guard<std::mutex> g(gLock);
@@ -311,4 +293,4 @@ void installRenderTargetHooks() {
     }
 }
 
-}  // namespace fx
+}

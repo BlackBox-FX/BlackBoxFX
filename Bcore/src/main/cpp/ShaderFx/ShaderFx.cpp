@@ -1,12 +1,3 @@
-// ShaderFx core: client-side post-processing for OpenGL ES games running inside BlackBox.
-//
-// Each frame (on Unity's render thread) the finished 3D scene is captured from the window
-// framebuffer - right before the HUD is drawn when HUD exclusion works, otherwise at
-// eglSwapBuffers - and drawn back through the selected preset shader, with bloom, scene
-// depth and an optional colour LUT available to it. Only what is displayed changes; the
-// game's memory, logic and network traffic are untouched.
-//
-// Shaders and settings live in /sdcard/Download/ShaderFx and are hot-reloaded.
 #include "Common.h"
 #include "DefaultShaders.h"
 
@@ -30,14 +21,13 @@
 namespace fx {
 namespace {
 
-constexpr int kReloadCheckInterval = 30;     // frames between file change checks
-constexpr int kMaxConsecutiveFailures = 30;  // failed captures before giving up on a context
+constexpr int kReloadCheckInterval = 30;
+constexpr int kMaxConsecutiveFailures = 30;
 constexpr double kStatsIntervalSec = 5.0;
 constexpr int kBloomLevels = 6;
 constexpr int kTimerQueries = 4;
 
 enum TextureUnit { kUnitScene = 0, kUnitBloom = 1, kUnitDepth = 2, kUnitLut = 3, kUnitAo = 4, kUnitSky = 5, kUnitCount = 6 };
-// GPU timing stages
 enum Stage { kStageCapture = 0, kStageBloom, kStageAo, kStageFinal, kStageCount };
 const char *kStageNames[kStageCount] = {"capture", "bloom", "ao", "final"};
 
@@ -50,9 +40,6 @@ void main() {
 }
 )";
 
-// Prepended to preset files that do not declare their own #version.
-// Colour maths runs at half precision (twice as fast on Adreno); screen coordinates and depth
-// stay at full precision.
 const char *kFragmentHeader = R"(#version 300 es
 precision mediump float;
 in highp vec2 vUv;
@@ -85,7 +72,6 @@ vec3 applyLut(vec3 c) {
 #line 1
 )";
 
-// Bloom chain: soft-threshold prefilter + 4-tap downsample, then 9-tap tent upsample.
 const char *kBloomPrefilter = R"(#version 300 es
 precision mediump float;
 in vec2 vUv;
@@ -142,7 +128,6 @@ void main() {
 )";
 
 
-// Ambient occlusion at half resolution: 8 depth samples on a rotated spiral.
 const char *kAoShader = R"(#version 300 es
 precision highp float;
 in vec2 vUv;
@@ -161,21 +146,24 @@ void main() {
     if (texture(uDepth, vUv).r >= 0.99999) { fragColor = vec4(1.0); return; }  // sky
     float dist = lin(vUv);
     float noise = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
-    float radius = uRadius / max(dist, 0.5);
+    // Screen-space radius, capped: close to the camera (tight caves, zoomed in) the uncapped
+    // radius spanned the whole screen, so the shading flipped as the camera moved.
+    float radius = min(uRadius / max(dist, 0.5), 0.05);
     vec2 aspect = vec2(uResolution.y / uResolution.x, 1.0);
-    float occlusion = 0.0;
+    float occlusion = 0.0, samples = 0.0;
     for (int i = 0; i < 8; i++) {
         float a = (float(i) + noise) * 0.7853982;
         float r = radius * (0.35 + 0.65 * fract(float(i) * 0.618 + noise));
-        float diff = dist - lin(vUv + vec2(cos(a), sin(a)) * r * aspect);
+        vec2 uv = vUv + vec2(cos(a), sin(a)) * r * aspect;
+        // Off-screen samples would read the clamped edge pixels: skip them.
+        if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) continue;
+        float diff = dist - lin(uv);
         occlusion += clamp(diff / uThickness, 0.0, 1.0) * (1.0 - smoothstep(uThickness, uThickness * 6.0, diff));
+        samples += 1.0;
     }
-    fragColor = vec4(vec3(1.0 - occlusion / 8.0), 1.0);
+    fragColor = vec4(vec3(1.0 - occlusion / max(samples, 1.0)), 1.0);
 }
 )";
-// Sky colour memory (1x1): averages the sky pixels (empty depth) found at 16 points in the upper
-// part of the screen and blends them into the previous value, so the haze colour follows the
-// time of day but doesn't change when the camera looks away from the sky.
 const char *kSkyShader = R"(#version 300 es
 precision highp float;
 out vec4 fragColor;
@@ -195,14 +183,15 @@ void main() {
         }
     }
     vec4 previous = texture(uPrevious, vec2(0.5));
-    if (count < 0.5) { fragColor = previous; return; }  // no sky visible: keep the memory
+    // Too little sky to trust: keep the memory. In caves a few "empty" pixels are just the void
+    // past the draw distance or a bright exit, and following them made the haze colour snap.
+    if (count < 3.5) { fragColor = previous; return; }
     vec3 current = sum / count;
-    // First sighting: take it directly; afterwards ease towards it.
-    float rate = previous.a > 0.5 ? uRate * clamp(count / 4.0, 0.25, 1.0) : 1.0;
+    // First sighting: take it directly; afterwards ease towards it (uRate is time-based).
+    float rate = previous.a > 0.5 ? uRate : 1.0;
     fragColor = vec4(mix(previous.rgb, current, rate), 1.0);
 }
 )";
-// ---------------------------------------------------------------- per-context state
 
 struct Target {
     GLuint texture = 0;
@@ -214,30 +203,25 @@ struct FxState {
     EGLContext context = EGL_NO_CONTEXT;
     bool failed = false;
 
-    // surface format
     bool surfaceKnown = false;
     EGLint surfRed = 0, surfAlpha = 0, surfDepth = 0, surfStencil = 0, surfSamples = 0;
 
-    // geometry + programs
     GLuint vao = 0, vbo = 0;
     GLuint program = 0;
     GLint uTex = -1, uTexel = -1, uResolution = -1, uTime = -1, uBloom = -1, uDepth = -1,
           uDepthValid = -1, uNear = -1, uFar = -1, uLut = -1, uLutSize = -1, uLutStrength = -1, uAO = -1;
     GLuint bloomPrefilter = 0, bloomDown = 0, bloomUp = 0;
-    // cached uniform locations of the internal passes
     GLint preSrc = -1, preTexel = -1, preThreshold = -1, downSrc = -1, downTexel = -1,
           upSrc = -1, upTexel = -1, upRadius = -1;
     GLuint aoProgram = 0;
     GLint aoDepth = -1, aoResolution = -1, aoNear = -1, aoFar = -1, aoRadius = -1, aoThickness = -1;
     Target ao;
-    Target sky[2];                    // ping-pong sky colour memory
+    Target sky[2];
     int skyIndex = 0;
     GLuint skyProgram = 0;
     GLint skyScene = -1, skyDepth = -1, skyPrevious = -1, skyRate = -1, uSky = -1;
-    // AO settings read from the current preset's constants
     float presetAo = 0, presetAoRadius = 0.6f, presetAoThickness = 0.35f;
 
-    // capture
     Target scene;
     bool sceneHasMips = false;
     GLenum sceneFormat = 0;
@@ -249,27 +233,28 @@ struct FxState {
     Target bloom[kBloomLevels];
     GLuint black2d = 0, white2d = 0, dummy3d = 0;
 
-    // LUT
     GLuint lut = 0;
     float lutSize = 0;
     std::string loadedLut;
     long loadedLutMtime = -2;
 
-    // per frame
     bool processedThisFrame = false;
     bool depthCapturedThisFrame = false;
-    bool depthFromInvalidate = false;  // captured right before Unity discarded the depth buffer
+    bool depthFromInvalidate = false;
+    int depthSnapshotFbo = -1, depthSnapshotDraws = 0;
+    int statsSnapshotFrames = 0;
     int consecutiveFailures = 0;
 
-    // hot reload
     int loadedGeneration = -1;
     std::string loadedPreset;
     long loadedPresetMtime = -2;
     long configMtime = -2;
     int framesSinceCheck = 0;
 
-    // stats
     double startTime = 0, statsStart = 0, statsFxTime = 0;
+    double lastSkyTime = 0;
+    float frameNear = 0.3f, frameFar = 500.0f;
+    bool loggedClipSource = false;
     int statsFrames = 0, statsUiSplits = 0, statsDepthFrames = 0;
     bool timerSupported = false;
     GLuint timers[kTimerQueries][kStageCount] = {};
@@ -296,7 +281,6 @@ PFNGLENDQUERYEXTPROC pEndQuery = nullptr;
 PFNGLGETQUERYOBJECTUIVEXTPROC pGetQueryUiv = nullptr;
 PFNGLGETQUERYOBJECTUI64VEXTPROC pGetQueryUi64v = nullptr;
 
-// ---------------------------------------------------------------- GL helpers
 
 GLuint compile(GLenum type, const std::string &src, std::string &error) {
     GLuint shader = glCreateShader(type);
@@ -361,10 +345,7 @@ GLuint makeTexture2D(GLint internalFormat, GLsizei w, GLsizei h, GLenum format, 
     return tex;
 }
 
-// ---------------------------------------------------------------- saved GL state
 
-// Everything this pass touches is saved and restored, so the game's renderer never sees a
-// difference - important because the pass can run in the middle of a frame (before the HUD).
 struct SavedState {
     GLint program, activeTexture, arrayBuffer, vao, unpackBuffer;
     GLint tex2d[kUnitCount], tex3d[kUnitCount], sampler[kUnitCount];
@@ -411,7 +392,6 @@ struct SavedState {
         rasterDiscard = glIsEnabled(GL_RASTERIZER_DISCARD);
         glGetBooleanv(GL_COLOR_WRITEMASK, colorMask);
 
-        // Neutral state for our passes.
         glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
         glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
         glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
@@ -470,7 +450,6 @@ struct SavedState {
     }
 };
 
-// ---------------------------------------------------------------- presets / LUT / config
 
 std::string bundledSource(const std::string &name) {
     for (const auto &p : kDefaultPresets) {
@@ -515,7 +494,6 @@ void cacheUniforms() {
     gFx.uSky = glGetUniformLocation(p, "uSky");
 }
 
-// The AO pass runs only when the preset uses it (AO > 0 and samples uAO).
 void readPresetAoSettings(const std::string &source) {
     std::map<std::string, float> v = parseConstFloats(source);
     bool usesAo = source.find("uAO") != std::string::npos;
@@ -524,7 +502,6 @@ void readPresetAoSettings(const std::string &source) {
     if (v.count("AO_THICKNESS")) gFx.presetAoThickness = std::max(0.01f, v["AO_THICKNESS"]);
 }
 
-// Loads (or reloads) the selected preset. On error the previous program stays active.
 void loadPreset(const std::string &name) {
     std::string file = path(name + ".frag");
     std::string source;
@@ -552,7 +529,6 @@ void loadPreset(const std::string &name) {
     if (gFx.program) cacheUniforms();
 }
 
-// Parses an Adobe/Resolve .cube 3D LUT into a GL_TEXTURE_3D.
 void loadLut(const std::string &name) {
     gFx.loadedLut = name;
     gFx.loadedLutMtime = name.empty() ? -1 : mtimeOf(path(name));
@@ -608,14 +584,13 @@ void loadLut(const std::string &name) {
     LOGI("loaded LUT '%s' (%d^3)", name.c_str(), size);
 }
 
-// Must be called with neutral GL state (inside SavedState save/restore).
 void checkForChanges() {
     bool forced = config().forceReload.exchange(false);
     if (!forced && ++gFx.framesSinceCheck < kReloadCheckInterval && gFx.loadedGeneration >= 0) return;
     gFx.framesSinceCheck = 0;
     if (forced) {
-        gFx.configMtime = -2;         // re-read config.txt
-        gFx.loadedPresetMtime = -2;   // and recompile the preset
+        gFx.configMtime = -2;
+        gFx.loadedPresetMtime = -2;
         gFx.loadedLutMtime = -2;
     }
 
@@ -637,7 +612,6 @@ void checkForChanges() {
     gFx.loadedGeneration = generation;
 }
 
-// ---------------------------------------------------------------- resources
 
 void readSurfaceFormat() {
     EGLDisplay display = eglGetCurrentDisplay();
@@ -665,7 +639,6 @@ bool initResources() {
         LOGE("unsupported GL context (%s), effect disabled", version ? version : "null");
         return false;
     }
-    // One oversized triangle covering the whole screen.
     const GLfloat verts[] = {-1.f, -1.f, 3.f, -1.f, -1.f, 3.f};
     glGenVertexArrays(1, &gFx.vao);
     glBindVertexArray(gFx.vao);
@@ -692,7 +665,6 @@ bool initResources() {
     gFx.bloomDown = linkInternal(kBloomDown, "bloom downsample");
     gFx.bloomUp = linkInternal(kBloomUp, "bloom upsample");
     gFx.aoProgram = linkInternal(kAoShader, "ambient occlusion");
-    // Cache uniform locations once instead of looking them up by name every frame.
     gFx.preSrc = glGetUniformLocation(gFx.bloomPrefilter, "uSrc");
     gFx.preTexel = glGetUniformLocation(gFx.bloomPrefilter, "uSrcTexel");
     gFx.preThreshold = glGetUniformLocation(gFx.bloomPrefilter, "uThreshold");
@@ -715,7 +687,6 @@ bool initResources() {
     gFx.skyPrevious = glGetUniformLocation(gFx.skyProgram, "uPrevious");
     gFx.skyRate = glGetUniformLocation(gFx.skyProgram, "uRate");
     for (auto &t : gFx.sky) {
-        // Half float so slow blending doesn't stall on 8-bit rounding (RGBA8 if unsupported).
         const unsigned short zero[4] = {0, 0, 0, 0};
         glGenTextures(1, &t.texture);
         glBindTexture(GL_TEXTURE_2D, t.texture);
@@ -747,7 +718,6 @@ bool initResources() {
     return true;
 }
 
-// Pixel transfer format/type for the sized internal formats we may need to mirror.
 bool transferFormat(GLenum internal, GLenum &format, GLenum &type) {
     switch (internal) {
         case GL_RGBA8: format = GL_RGBA; type = GL_UNSIGNED_BYTE; return true;
@@ -771,7 +741,6 @@ struct AttachmentInfo {
     GLint samples = 0;
 };
 
-// Internal format of an attachment of the framebuffer bound to GL_READ_FRAMEBUFFER.
 AttachmentInfo readAttachment(GLenum attachment) {
     AttachmentInfo info;
     GLint type = GL_NONE, name = 0;
@@ -794,7 +763,7 @@ AttachmentInfo readAttachment(GLenum attachment) {
         GLint level = 0, format = 0;
         glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, attachment,
                                               GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL, &level);
-        glActiveTexture(GL_TEXTURE0);  // unit 0's binding is restored by SavedState
+        glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, name);
         glGetTexLevelParameteriv(GL_TEXTURE_2D, level, GL_TEXTURE_INTERNAL_FORMAT, &format);
         if (glGetError() == GL_NO_ERROR) info.internal = format;
@@ -803,8 +772,6 @@ AttachmentInfo readAttachment(GLenum attachment) {
     return info;
 }
 
-// Formats to mirror the colour and depth of framebuffer `fbo` (must be bound for reading).
-// Blits from a multisampled source need an exact format match.
 void targetFormats(GLint fbo, GLenum &color, GLenum &depth) {
     GLenum f, t;
     if (fbo == 0) {
@@ -825,7 +792,6 @@ void targetFormats(GLint fbo, GLenum &color, GLenum &depth) {
     depth = d.internal && transferFormat(d.internal, f, t) ? d.internal : 0;
 }
 
-// (Re)allocates the scene capture texture in the given format.
 bool ensureSceneTarget(GLint width, GLint height, bool mips, GLenum internal) {
     GLenum format = GL_RGBA, type = GL_UNSIGNED_BYTE;
     transferFormat(internal, format, type);
@@ -863,7 +829,7 @@ bool ensureSceneTarget(GLint width, GLint height, bool mips, GLenum internal) {
 bool ensureDepthTarget(GLint width, GLint height, GLenum internal) {
     if (internal == 0) return false;
     if (internal != gFx.depthFormat) {
-        gFx.depthBroken = false;  // a new source format gets a fresh try
+        gFx.depthBroken = false;
         gFx.depthWidth = gFx.depthHeight = 0;
     }
     if (gFx.depthBroken) return false;
@@ -916,7 +882,6 @@ bool ensureBloomTargets(GLint width, GLint height) {
     return glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
 }
 
-// ---------------------------------------------------------------- passes
 
 void drawFullscreen() {
     glBindVertexArray(gFx.vao);
@@ -945,7 +910,6 @@ void runBloom() {
         const Target &src = gFx.bloom[i - 1];
         bloomPass(gFx.bloomDown, gFx.downSrc, gFx.downTexel, src.texture, src.width, src.height, gFx.bloom[i]);
     }
-    // Upsample back up, accumulating each level into the next larger one.
     glEnable(GL_BLEND);
     glBlendFuncSeparate(GL_ONE, GL_ONE, GL_ZERO, GL_ONE);
     glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
@@ -958,7 +922,6 @@ void runBloom() {
     glDisable(GL_BLEND);
 }
 
-// Updates the sky colour memory from this frame (only where the depth shows open sky).
 void runSky(bool depthValid) {
     if (!depthValid || !gFx.skyProgram) return;
     const Target &previous = gFx.sky[gFx.skyIndex];
@@ -975,12 +938,14 @@ void runSky(bool depthValid) {
     glUniform1i(gFx.skyScene, 0);
     glUniform1i(gFx.skyDepth, 1);
     glUniform1i(gFx.skyPrevious, 2);
-    glUniform1f(gFx.skyRate, 0.05f);
+    double now = nowSec();
+    double dt = gFx.lastSkyTime > 0 ? std::min(now - gFx.lastSkyTime, 0.5) : 0.016;
+    gFx.lastSkyTime = now;
+    glUniform1f(gFx.skyRate, (float) (1.0 - std::exp(-dt / 4.0)));
     drawFullscreen();
     gFx.skyIndex = 1 - gFx.skyIndex;
 }
 
-// Ambient occlusion into a half-resolution R8 target. Returns false when skipped.
 bool runAo(bool depthValid) {
     bool wanted = depthValid && gFx.aoProgram && gFx.presetAo > 0.0f &&
                   !(config().thermalGuard && config().thermalLevel >= 2);
@@ -1011,16 +976,14 @@ bool runAo(bool depthValid) {
     glBindTexture(GL_TEXTURE_2D, gFx.depthTexture);
     glUniform1i(gFx.aoDepth, 0);
     glUniform2f(gFx.aoResolution, (float) gFx.scene.width, (float) gFx.scene.height);
-    glUniform1f(gFx.aoNear, config().cameraNear.load());
-    glUniform1f(gFx.aoFar, config().cameraFar.load());
+    glUniform1f(gFx.aoNear, gFx.frameNear);
+    glUniform1f(gFx.aoFar, gFx.frameFar);
     glUniform1f(gFx.aoRadius, gFx.presetAoRadius);
     glUniform1f(gFx.aoThickness, gFx.presetAoThickness);
     drawFullscreen();
     return true;
 }
 
-// Copies the depth buffer of framebuffer `fbo` (region x,y,w,h) into our depth texture while
-// it still holds the scene. Later captures in a frame overwrite earlier ones.
 void captureDepth(GLint fbo, GLint x, GLint y, GLint w, GLint h, GLenum internal) {
     if (!config().depthEffects) return;
     if (!ensureDepthTarget(w, h, internal)) return;
@@ -1038,8 +1001,6 @@ void captureDepth(GLint fbo, GLint x, GLint y, GLint w, GLint h, GLenum internal
     gFx.depthCapturedThisFrame = true;
 }
 
-// Per-stage GPU timing with EXT_disjoint_timer_query. A ring of kTimerQueries frames, each
-// with one query per stage; results are collected a few frames later without stalling.
 void collectTimers() {
     for (int slot = 0; slot < kTimerQueries; slot++) {
         if (!gFx.slotBusy[slot]) continue;
@@ -1077,7 +1038,7 @@ void beginFrameTiming() {
     gFx.timingThisFrame = false;
     if (!gFx.timerSupported || !config().stats) return;
     collectTimers();
-    if (gFx.slotBusy[gFx.timerIndex]) return;  // results still in flight: skip timing this frame
+    if (gFx.slotBusy[gFx.timerIndex]) return;
     gFx.slotBusy[gFx.timerIndex] = true;
     gFx.timingThisFrame = true;
 }
@@ -1113,8 +1074,6 @@ bool ensureContext() {
     return !gFx.failed;
 }
 
-// The whole effect on framebuffer `fbo` (0 = window), region rx,ry,width,height: capture the
-// scene (+depth), bloom, mipmaps, then the preset pass written back into the same region.
 void processFrame(bool beforeUi, GLint fbo, GLint rx, GLint ry, GLint width, GLint height) {
     if (gFx.processedThisFrame || !ensureContext()) return;
     gFx.processedThisFrame = true;
@@ -1155,7 +1114,6 @@ void processFrame(bool beforeUi, GLint fbo, GLint rx, GLint ry, GLint width, GLi
     }
     GLenum err = glGetError();
     if (err == GL_INVALID_FRAMEBUFFER_OPERATION && fbo != 0 && repairFramebuffer(fbo)) {
-        // Our scene MSAA made Unity's framebuffer unusable; it is single-sample again now.
         gFx.scene.width = gFx.scene.height = 0;
         endStage(kStageCapture);
         endFrameTiming();
@@ -1179,10 +1137,19 @@ void processFrame(bool beforeUi, GLint fbo, GLint rx, GLint ry, GLint width, GLi
     }
     gFx.consecutiveFailures = 0;
 
-    // Before the HUD the window depth is intact. At swap it may already be discarded, in which
-    // case the copy taken just before the discard is used.
-    if (beforeUi || !gFx.depthFromInvalidate) captureDepth(fbo, rx, ry, width, height, depthFormat);
+    bool useSnapshot = beforeUi && gFx.depthSnapshotFbo == fbo && gFx.depthCapturedThisFrame &&
+                       drawsSinceDepthClear(fbo) < gFx.depthSnapshotDraws;
+    if (useSnapshot) gFx.statsSnapshotFrames++;
+    else if (beforeUi || !gFx.depthFromInvalidate) captureDepth(fbo, rx, ry, width, height, depthFormat);
     bool depthValid = gFx.depthCapturedThisFrame && !gFx.depthBroken;
+
+    bool fromGame = config().sceneFbo.load() == fbo && config().sceneNear.load() > 0.0f;
+    gFx.frameNear = fromGame ? config().sceneNear.load() : config().cameraNear.load();
+    gFx.frameFar = fromGame ? config().sceneFar.load() : config().cameraFar.load();
+    if (!gFx.loggedClipSource && fromGame) {
+        gFx.loggedClipSource = true;
+        LOGI("depth effects use the game's camera clip planes (camera_near/camera_far are a fallback)");
+    }
 
     if (mips) {
         glActiveTexture(GL_TEXTURE0);
@@ -1204,7 +1171,6 @@ void processFrame(bool beforeUi, GLint fbo, GLint rx, GLint ry, GLint width, GLi
 
     beginStage(kStageFinal);
 
-    // Final pass, back into the region the scene came from.
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
     glViewport(rx, ry, width, height);
     glUseProgram(gFx.program);
@@ -1230,8 +1196,8 @@ void processFrame(bool beforeUi, GLint fbo, GLint rx, GLint ry, GLint width, GLi
     glUniform2f(gFx.uResolution, (float) width, (float) height);
     glUniform1f(gFx.uTime, (float) (nowSec() - gFx.startTime));
     glUniform1f(gFx.uDepthValid, depthValid ? 1.0f : 0.0f);
-    glUniform1f(gFx.uNear, config().cameraNear.load());
-    glUniform1f(gFx.uFar, config().cameraFar.load());
+    glUniform1f(gFx.uNear, gFx.frameNear);
+    glUniform1f(gFx.uFar, gFx.frameFar);
     glUniform1f(gFx.uLutSize, gFx.lutSize);
     glUniform1f(gFx.uLutStrength, gFx.lut ? config().lutStrength.load() : 0.0f);
     drawFullscreen();
@@ -1262,8 +1228,6 @@ float readBatteryTemp() {
     return NAN;
 }
 
-// Heat guard: steps the frame rate (and AO) down as the battery warms, back up as it cools.
-// Level 1 at thermal_limit, level 2 at +2C; stepping back down needs ~1.5C of cooling.
 void updateHeatGuard() {
     Config &c = config();
     float temp = readBatteryTemp();
@@ -1282,7 +1246,7 @@ void updateHeatGuard() {
     }
     if (next != level) {
         c.thermalLevel = next;
-        c.generation++;  // makes UnityFx re-apply the frame rate
+        c.generation++;
         LOGW("heat guard: battery %.1fC -> level %d (%s)", temp, next,
              next == 0 ? "full settings" : next == 1 ? "45 fps" : "30 fps, AO off");
     }
@@ -1290,7 +1254,6 @@ void updateHeatGuard() {
 
 std::atomic<bool> gLaunchHealthy{false};
 
-// ~20 s of rendering = a healthy launch: clear the launch guard's pending marker.
 void markLaunchHealthy() {
     if (gLaunchHealthy.load() || gFx.startTime <= 0 || nowSec() - gFx.startTime < 20.0) return;
     if (gLaunchHealthy.exchange(true)) return;
@@ -1318,16 +1281,16 @@ void endFrame() {
                 len += snprintf(stages + len, sizeof(stages) - len, "%s%s %.2f", len ? ", " : "", kStageNames[s],
                                 gFx.stageSum[s] / gFx.stageSamples[s]);
             }
-            LOGI("stats: %.1f fps | effect %s '%s' | cpu %.2f ms gpu %.2f ms (%s) | before-HUD %d%% depth %d%% "
+            LOGI("stats: %.1f fps | effect %s '%s' | cpu %.2f ms gpu %.2f ms (%s) | before-HUD %d%% depth %d%% (saved %d%%) "
                  "| lut %s | battery %.1fC heat level %d",
                  gFx.statsFrames / elapsed, config().enabled ? "ON" : "OFF", gFx.loadedPreset.c_str(),
                  gFx.statsFxTime * 1000.0 / n,
                  gFx.gpuTimeSamples ? gFx.gpuTimeSum / gFx.gpuTimeSamples : -1.0, stages,
-                 gFx.statsUiSplits * 100 / n, gFx.statsDepthFrames * 100 / n,
+                 gFx.statsUiSplits * 100 / n, gFx.statsDepthFrames * 100 / n, gFx.statsSnapshotFrames * 100 / n,
                  gFx.lut ? gFx.loadedLut.c_str() : "none", config().batteryTemp.load(), config().thermalLevel.load());
         }
         gFx.statsStart = now;
-        gFx.statsFrames = gFx.statsUiSplits = gFx.statsDepthFrames = 0;
+        gFx.statsFrames = gFx.statsUiSplits = gFx.statsDepthFrames = gFx.statsSnapshotFrames = 0;
         gFx.statsFxTime = gFx.gpuTimeSum = 0;
         gFx.gpuTimeSamples = 0;
         for (int s = 0; s < kStageCount; s++) {
@@ -1338,6 +1301,8 @@ void endFrame() {
     gFx.processedThisFrame = false;
     gFx.depthCapturedThisFrame = false;
     gFx.depthFromInvalidate = false;
+    gFx.depthSnapshotFbo = -1;
+    gFx.depthSnapshotDraws = 0;
 }
 
 void onSwap() {
@@ -1346,6 +1311,7 @@ void onSwap() {
     eglQuerySurface(eglGetCurrentDisplay(), eglGetCurrentSurface(EGL_DRAW), EGL_WIDTH, &width);
     eglQuerySurface(eglGetCurrentDisplay(), eglGetCurrentSurface(EGL_DRAW), EGL_HEIGHT, &height);
     processFrame(false, 0, 0, 0, width, height);
+    renderHooksEndFrame();
     if (gFx.context != EGL_NO_CONTEXT) endFrame();
 }
 
@@ -1362,19 +1328,49 @@ EGLBoolean my_eglSwapBuffersWithDamageKHR(EGLDisplay display, EGLSurface surface
     if (gInSwap) return orig_eglSwapBuffersWithDamageKHR(display, surface, rects, nRects);
     gInSwap = true;
     onSwap();
-    // The effect redraws the whole frame, so report full-surface damage.
     EGLBoolean result = orig_eglSwapBuffersWithDamageKHR(display, surface, nullptr, 0);
     gInSwap = false;
     return result;
 }
 
-}  // namespace
+}
 
 void runEffectBeforeUi(int fbo, int x, int y, int width, int height) {
     processFrame(true, fbo, x, y, width, height);
 }
 
-// The window's depth is about to be discarded: keep a copy for the swap-time pass.
+void captureDepthBeforeClear(int fbo, int sceneDraws) {
+    if (gFx.processedThisFrame || !config().depthEffects || !ensureContext()) return;
+    if (gFx.depthSnapshotFbo == fbo && sceneDraws <= gFx.depthSnapshotDraws) return;
+    EGLint width = 0, height = 0;
+    eglQuerySurface(eglGetCurrentDisplay(), eglGetCurrentSurface(EGL_DRAW), EGL_WIDTH, &width);
+    eglQuerySurface(eglGetCurrentDisplay(), eglGetCurrentSurface(EGL_DRAW), EGL_HEIGHT, &height);
+    if (width <= 0 || height <= 0) return;
+    setRenderHooksBusy(true);
+    SavedState saved{};
+    saved.save();
+    if (!gFx.surfaceKnown) readSurfaceFormat();
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+    GLenum colorFormat = 0, depthFormat = 0;
+    targetFormats(fbo, colorFormat, depthFormat);
+    bool before = gFx.depthCapturedThisFrame;
+    gFx.depthCapturedThisFrame = false;
+    if (depthFormat) captureDepth(fbo, 0, 0, width, height, depthFormat);
+    if (gFx.depthCapturedThisFrame) {
+        static int logs = 0;
+        if (logs < 5) {
+            logs++;
+            LOGI("scene depth saved before a mid-frame depth clear on fbo %d (%d draws)", fbo, sceneDraws);
+        }
+        gFx.depthSnapshotFbo = fbo;
+        gFx.depthSnapshotDraws = sceneDraws;
+    } else {
+        gFx.depthCapturedThisFrame = before;
+    }
+    saved.restore();
+    setRenderHooksBusy(false);
+}
+
 void captureDepthNow() {
     if (gFx.processedThisFrame || !config().depthEffects || !ensureContext()) return;
     EGLint width = 0, height = 0;
@@ -1393,9 +1389,8 @@ void captureDepthNow() {
     setRenderHooksBusy(false);
 }
 
-}  // namespace fx
+}
 
-// ---------------------------------------------------------------- JNI (in-game gestures)
 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_top_niunaijun_blackbox_closecode_ShaderFxNative_toggle(JNIEnv *, jclass) {
@@ -1427,7 +1422,6 @@ Java_top_niunaijun_blackbox_closecode_ShaderFxNative_isEnabled(JNIEnv *, jclass)
     return fx::config().enabled.load();
 }
 
-// "fps;gpuMs;cpuMs" from the most recent 5-second stats window (gpu -1 = unknown).
 extern "C" JNIEXPORT jstring JNICALL
 Java_top_niunaijun_blackbox_closecode_ShaderFxNative_stats(JNIEnv *env, jclass) {
     char buf[96];
@@ -1437,7 +1431,6 @@ Java_top_niunaijun_blackbox_closecode_ShaderFxNative_stats(JNIEnv *env, jclass) 
     return env->NewStringUTF(buf);
 }
 
-// Newline-separated preset names found in the ShaderFx folder.
 extern "C" JNIEXPORT jstring JNICALL
 Java_top_niunaijun_blackbox_closecode_ShaderFxNative_presets(JNIEnv *env, jclass) {
     std::string out;
@@ -1445,13 +1438,11 @@ Java_top_niunaijun_blackbox_closecode_ShaderFxNative_presets(JNIEnv *env, jclass
     return env->NewStringUTF(out.c_str());
 }
 
-// Re-reads config.txt and the current preset/LUT on the next frame.
 extern "C" JNIEXPORT void JNICALL
 Java_top_niunaijun_blackbox_closecode_ShaderFxNative_reload(JNIEnv *, jclass) {
     fx::config().forceReload = true;
 }
 
-// Restores a bundled preset file to its default. Returns false for non-bundled names.
 extern "C" JNIEXPORT jboolean JNICALL
 Java_top_niunaijun_blackbox_closecode_ShaderFxNative_resetPreset(JNIEnv *env, jclass, jstring jname) {
     const char *name = env->GetStringUTFChars(jname, nullptr);
@@ -1471,18 +1462,17 @@ __attribute__((constructor)) static void shaderfx_init() {
     fx::installDefaults();
     fx::loadConfig();
 
-    // Safe mode (after repeated early exits, e.g. a game update that disagrees with a hook):
-    // only the swap-time shader pass below is installed.
     fx::config().safeMode = fx::mtimeOf(fx::path("safe_mode")) >= 0;
     if (fx::config().safeMode) {
         LOGW("SAFE MODE: engine, render-target and texture hooks are not installed "
              "(see Download/ShaderFx/safe_mode)");
     } else {
-        fx::installEglConfigHooks();   // 1 + 3: 32-bit colour, MSAA
-        fx::installTextureHooks();     // 2: anisotropic/trilinear filtering
-        fx::installRenderTargetHooks(); // 1 + 3 for Unity's scene render target
-        fx::installRenderHooks();      // 5 + 8: depth capture, HUD exclusion
-        fx::startUnityTweaks();        // 4: Unity quality settings
+        fx::installEglConfigHooks();
+        fx::installTextureHooks();
+        fx::installRenderTargetHooks();
+        fx::installRenderHooks();
+        fx::startUnityTweaks();
+        fx::startChatBridge();
     }
 
     fx::hookFunction(fx::findSymbol("libEGL.so", "eglSwapBuffers"), (void *) fx::my_eglSwapBuffers,
@@ -1490,4 +1480,22 @@ __attribute__((constructor)) static void shaderfx_init() {
     fx::hookFunction(fx::findSymbol("libEGL.so", "eglSwapBuffersWithDamageKHR"),
                      (void *) fx::my_eglSwapBuffersWithDamageKHR,
                      (void **) &fx::orig_eglSwapBuffersWithDamageKHR, "eglSwapBuffersWithDamageKHR");
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_top_niunaijun_blackbox_closecode_ShaderFxNative_chatLine(JNIEnv *env, jclass, jstring jname, jstring jtext,
+                                                               jstring jchannel) {
+    auto str = [env](jstring s) {
+        if (!s) return std::string();
+        const char *c = env->GetStringUTFChars(s, nullptr);
+        std::string out = c ? c : "";
+        if (c) env->ReleaseStringUTFChars(s, c);
+        return out;
+    };
+    fx::queueChatLine(str(jname), str(jtext), str(jchannel));
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_top_niunaijun_blackbox_closecode_ShaderFxNative_chatBridgeStatus(JNIEnv *env, jclass) {
+    return env->NewStringUTF(fx::chatBridgeStatus().c_str());
 }

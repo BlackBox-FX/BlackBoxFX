@@ -4,12 +4,6 @@ import java.io.File;
 
 import top.niunaijun.blackbox.utils.Slog;
 
-/**
- * Protects against crash loops after a game update. Each launch is marked as pending until
- * libshaderfx reports ~20 seconds of healthy rendering (it deletes the marker). If two
- * launches in a row end before that, ShaderFx switches itself to safe mode: only the plain
- * swap-time shader pass is installed, none of the engine / render-target / texture hooks.
- */
 final class ShaderFxLaunchGuard {
     private static final String TAG = "ShaderFx";
     private static final int FAILURES_FOR_SAFE_MODE = 2;
@@ -21,7 +15,6 @@ final class ShaderFxLaunchGuard {
     private ShaderFxLaunchGuard() {
     }
 
-    /** Called before the library loads. */
     static void onLaunch(String packageName, String gameVersion) {
         new File(ShaderFxFiles.DIR).mkdirs();
         int failures = readInt(FAILURES);

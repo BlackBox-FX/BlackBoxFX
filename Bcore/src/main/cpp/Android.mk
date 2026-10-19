@@ -66,7 +66,8 @@ LOCAL_SRC_FILES := ShaderFx/ShaderFx.cpp \
     ShaderFx/TextureFx.cpp \
     ShaderFx/RenderHooks.cpp \
     ShaderFx/RenderTargetFx.cpp \
-    ShaderFx/UnityFx.cpp
+    ShaderFx/UnityFx.cpp \
+    ShaderFx/ChatFx.cpp
 LOCAL_C_INCLUDES += $(LOCAL_PATH)
 LOCAL_CPPFLAGS += -std=c++17 -fvisibility=hidden -fno-exceptions -fno-rtti
 LOCAL_LDFLAGS += -Wl,--gc-sections,--strip-all,-z,max-page-size=16384

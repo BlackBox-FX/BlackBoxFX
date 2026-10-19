@@ -1,11 +1,3 @@
-// Item 4: Unity quality settings (frame rate, shadows, LOD, lights, texture resolution).
-//
-// libil2cpp exports il2cpp_resolve_icall, which returns Unity's native implementation of
-// engine calls such as "UnityEngine.QualitySettings::set_shadowDistance". Settings must be
-// changed on Unity's main thread, so we hook a cheap per-frame engine call that game scripts
-// make from the main thread (Time.deltaTime and friends) and apply/re-apply from there.
-// Values are only written when they differ, so the game's own settings menu can't silently
-// undo them for long, and unchanged settings cost nothing.
 #include "Common.h"
 
 #include <dlfcn.h>
@@ -66,19 +58,16 @@ void resolve(ResolveIcall resolveIcall, S &setting) {
     LOGI("unity %s: get=%p set=%p", setting.name, (void *) setting.get, (void *) setting.set);
 }
 
-// Resolved icalls are often one-instruction `b <target>` thunks (4 bytes) - too small to
-// inline-hook safely. Follow such branches to the real function.
 void *followThunks(void *p) {
     for (int i = 0; p && i < 4; i++) {
         uint32_t insn = *reinterpret_cast<const uint32_t *>(p);
-        if ((insn & 0xFC000000u) != 0x14000000u) break;  // AArch64 unconditional B
+        if ((insn & 0xFC000000u) != 0x14000000u) break;
         int64_t offset = (int64_t) ((int32_t) (insn << 6) >> 6) * 4;
         p = reinterpret_cast<char *>(p) + offset;
     }
     return p;
 }
 
-// Setter hooks: whatever value the game sets, ours wins (when configured).
 void (*orig_setTargetFps)(int) = nullptr;
 void (*orig_setPixelLights)(int) = nullptr;
 void (*orig_setShadowDistance)(float) = nullptr;
@@ -103,8 +92,6 @@ void hookSetter(void *setter, void *replacement, void **orig, const char *what) 
     hookFunction(followThunks(setter), replacement, orig, what);
 }
 
-// Settings without a getter are written once per config change (their setters are hooked
-// where possible, so later game writes can't undo them).
 void applyInt(IntSetting &s, int wanted, bool enabled, bool force) {
     if (!enabled || !s.set) return;
     if (!s.get && !force) return;
@@ -135,15 +122,14 @@ void applySettings(bool configChanged) {
     applyFloat(gLodBias, c.lodBias, c.lodBias > 0, configChanged);
     applyInt(gPixelLights, c.pixelLights, c.pixelLights >= 0, configChanged);
     applyInt(gTextureLimit, c.textureLimit, c.textureLimit >= 0, configChanged);
-    applyInt(gAniso, 2 /* AnisotropicFiltering.ForceEnable */, c.anisotropy > 1, configChanged);
-    // MSAA on Unity's own render targets, where the 3D scene is actually drawn.
+    applyInt(gAniso, 2 , c.anisotropy > 1, configChanged);
     applyInt(gAntiAliasing, c.msaa, c.msaa == 2 || c.msaa == 4 || c.msaa == 8, configChanged);
 }
 
-// Called from the hooked per-frame engine calls; only acts on Unity's main thread and at
-// most every 3 seconds (or right away after a config change).
 void maybeApply() {
-    if (tApplying || !threadNameIs("UnityMain")) return;
+    thread_local bool onMain = false;
+    if (!onMain) onMain = threadNameIs("UnityMain");
+    if (tApplying || !onMain) return;
     double now = nowSec();
     int generation = config().generation.load();
     bool configChanged = generation != gAppliedGeneration.load();
@@ -172,9 +158,6 @@ float my_get_time() {
 }
 
 void *waitForIl2cpp(void *) {
-    // libil2cpp is loaded by Unity a little after the process starts, in the game's own
-    // linker namespace - dlopen from ours can't see it, so find it with xdl (which walks
-    // the loaded modules directly).
     void *handle = nullptr;
     for (int i = 0; i < 240 && handle == nullptr; i++) {
         handle = xdl_open("libil2cpp.so", XDL_DEFAULT);
@@ -192,7 +175,6 @@ void *waitForIl2cpp(void *) {
         LOGW("il2cpp_resolve_icall not exported, Unity settings unavailable");
         return nullptr;
     }
-    // The engine registers its icalls during startup; give it a moment.
     void *probe = nullptr;
     for (int i = 0; i < 120 && probe == nullptr; i++) {
         probe = resolveIcall("UnityEngine.Time::get_deltaTime");
@@ -204,7 +186,7 @@ void *waitForIl2cpp(void *) {
     resolve(resolveIcall, gShadowCascades);
     resolve(resolveIcall, gPixelLights);
     resolve(resolveIcall, gTextureLimit);
-    if (!gTextureLimit.set) {  // name before Unity 2022.2
+    if (!gTextureLimit.set) {
         gTextureLimit.name = "QualitySettings::masterTextureLimit";
         resolve(resolveIcall, gTextureLimit);
     }
@@ -226,7 +208,11 @@ void *waitForIl2cpp(void *) {
     return nullptr;
 }
 
-}  // namespace
+}
+
+bool unityScriptsRunning() {
+    return gLoggedFirstApply.load();
+}
 
 void startUnityTweaks() {
     if (!config().unityTweaks) {
@@ -239,4 +225,4 @@ void startUnityTweaks() {
     }
 }
 
-}  // namespace fx
+}

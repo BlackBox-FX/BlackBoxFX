@@ -1,11 +1,7 @@
-// Bundled ShaderFx presets, config and readme. They are written to /sdcard/Download/ShaderFx
-// on first run and can be edited there freely (bundled presets from an older ShaderFx
-// version are replaced; the old file is kept as .bak).
 #pragma once
 
 #define SHADERFX_PRESET_TAG "ShaderFx preset v4"
 
-// Shared body for the bundled presets; each preset only sets the constants.
 #define SHADERFX_COMMON_BODY R"(
 vec3 tap(vec2 o) { return texture(uTex, vUv + o * uTexel).rgb; }
 float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }

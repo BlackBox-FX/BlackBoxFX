@@ -494,13 +494,6 @@ boolean success = GoogleAccountManagerProxy.addAccount(account, password, extras
 - **Community**: Join BlackBox user forums
 - **Issues**: Report bugs with detailed logs
 
-### Version History
-- **v2.0**: Complete rewrite with new architecture
-- **v2.1**: WebView and browser compatibility
-- **v2.2**: Google services integration
-- **v2.3**: Background job management
-- **Current**: UID spoofing and crash prevention
-
 ### Future Features
 - **Enhanced Security**: Additional anti-detection features
 - **Performance**: Memory and CPU optimization

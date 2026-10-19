@@ -841,7 +841,6 @@ public class BActivityThread extends IBActivityThread.Stub {
      */
     private static boolean isAntiDetectProvider(String className) {
         String lower = className.toLowerCase();
-        // Meituan Hades anti-cheat
         return lower.contains("hades")
                 || lower.contains("ztuni")
                 // Douyin/TikTok security

@@ -60,9 +60,12 @@ bool threadNameIs(const char *name) {
 }
 
 bool isUnityThread() {
+    thread_local bool known = false;
+    if (known) return true;
     char name[17] = {0};
     prctl(PR_GET_NAME, name, 0, 0, 0);
-    return strncmp(name, "Unity", 5) == 0;
+    known = strncmp(name, "Unity", 5) == 0;
+    return known;
 }
 
 bool readFile(const std::string &file, std::string &out) {
@@ -83,7 +86,6 @@ void writeFile(const std::string &file, const std::string &content) {
     close(fd);
 }
 
-// Millisecond resolution so quick successive edits (menu sliders) are all noticed.
 long mtimeOf(const std::string &file) {
     struct stat st{};
     if (stat(file.c_str(), &st) != 0) return -1;
@@ -124,7 +126,6 @@ bool parseBool(const std::string &v) {
     return v == "1" || v == "true" || v == "on" || v == "yes";
 }
 
-// Procedural 3D LUT in .cube format so a couple of grades ship without image files.
 std::string makeCube(const char *title, int size, void (*grade)(float &, float &, float &)) {
     std::string out = std::string("TITLE \"") + title + "\"\nLUT_3D_SIZE " + std::to_string(size) + "\n";
     char line[64];
@@ -143,7 +144,6 @@ std::string makeCube(const char *title, int size, void (*grade)(float &, float &
 }
 
 float filmCurve(float x) {
-    // soft toe and shoulder
     float t = x * x * (3.0f - 2.0f * x);
     return x + (t - x) * 0.35f;
 }
@@ -151,7 +151,7 @@ float filmCurve(float x) {
 void gradeWarmFilm(float &r, float &g, float &b) {
     r = filmCurve(r) * 1.04f + 0.01f;
     g = filmCurve(g) * 1.00f + 0.005f;
-    b = filmCurve(b) * 0.92f + 0.02f;   // lifted, slightly warm blacks
+    b = filmCurve(b) * 0.92f + 0.02f;
     float l = 0.2126f * r + 0.7152f * g + 0.0722f * b;
     r = l + (r - l) * 1.08f;
     g = l + (g - l) * 1.08f;
@@ -170,7 +170,7 @@ void gradeTealOrange(float &r, float &g, float &b) {
     b = filmCurve(b);
 }
 
-}  // namespace
+}
 
 int effectiveFps() {
     int fps = config().targetFps.load();
@@ -194,14 +194,12 @@ std::map<std::string, float> parseConstFloats(const std::string &source) {
     return values;
 }
 
-// Replaces the values of matching `const float` declarations, keeping everything else.
 std::string applyConstFloats(std::string source, const std::map<std::string, float> &values) {
     for (const auto &kv : values) {
         std::string decl = "const float " + kv.first;
         size_t pos = source.find(decl);
         while (pos != std::string::npos) {
             size_t after = pos + decl.size();
-            // whole-name match only (AO vs AO_RADIUS)
             if (after < source.size() && (isalnum((unsigned char) source[after]) || source[after] == '_')) {
                 pos = source.find(decl, after);
                 continue;
@@ -283,8 +281,6 @@ void installDefaults() {
             writeFile(file, p.source);
         } else if (existing.find(SHADERFX_PRESET_TAG) == std::string::npos &&
                    existing.find("#version") == std::string::npos) {
-            // Bundled preset from an older ShaderFx: keep a backup and install the new version,
-            // carrying over the values the user tuned.
             writeFile(file + ".bak", existing);
             writeFile(file, applyConstFloats(p.source, parseConstFloats(existing)));
             LOGI("upgraded preset %s (tuned values kept)", p.name);
@@ -296,8 +292,6 @@ void installDefaults() {
     if (mtimeOf(path("teal_orange.cube")) < 0) {
         writeFile(path("teal_orange.cube"), makeCube("ShaderFx teal orange", 17, gradeTealOrange));
     }
-    // Write the config when missing, or upgrade one from the first ShaderFx version
-    // (which had no rendering-upgrade keys).
     std::string existing;
     if (!readFile(path("config.txt"), existing) || existing.find("color_depth") == std::string::npos) {
         writeFile(path("config.txt"), kDefaultConfig);
@@ -305,4 +299,4 @@ void installDefaults() {
     writeFile(path("README.txt"), kReadme);
 }
 
-}  // namespace fx
+}

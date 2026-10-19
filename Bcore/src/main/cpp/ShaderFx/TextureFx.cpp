@@ -1,8 +1,3 @@
-// Item 2: anisotropic + trilinear filtering for the game's mipmapped textures.
-//
-// Whenever the game sets a mipmapped minification filter on a texture or sampler object,
-// we also raise GL_TEXTURE_MAX_ANISOTROPY_EXT (and optionally upgrade to trilinear).
-// Textures without mipmaps (UI, render targets, shadow maps) are left untouched.
 #include "Common.h"
 
 #include <EGL/egl.h>
@@ -19,7 +14,6 @@ void (*orig_glTexParameteri)(GLenum, GLenum, GLint) = nullptr;
 void (*orig_glTexParameterf)(GLenum, GLenum, GLfloat) = nullptr;
 void (*orig_glSamplerParameteri)(GLuint, GLenum, GLint) = nullptr;
 void (*orig_glSamplerParameterf)(GLuint, GLenum, GLfloat) = nullptr;
-// Extra slots for additional copies of the same entry point (libGLESv2 vs libGLESv3).
 void *gSpare[16];
 
 thread_local float tMaxAniso = -1.0f;
@@ -49,9 +43,6 @@ float wantedAniso() {
     return v;
 }
 
-// Only smoothly filtered (bilinear/trilinear) mipmapped textures are upgraded. Point-filtered
-// (NEAREST) textures are left exactly as the game set them: that look is intentional, and
-// pixel-exact checks such as ACTk's WallHack detector rely on it.
 bool isMipmapFilter(GLint f) {
     return f == GL_LINEAR_MIPMAP_NEAREST || f == GL_LINEAR_MIPMAP_LINEAR;
 }
@@ -108,8 +99,6 @@ void my_glSamplerParameterf(GLuint sampler, GLenum pname, GLfloat param) {
     orig_glSamplerParameterf(sampler, pname, param);
 }
 
-// Hooks every distinct copy of `name` (libGLESv3 / libGLESv2 exports). The first original
-// becomes the one we call; others go to spare slots (they dispatch to the same driver).
 void hookAll(const char *name, void *replacement, void **orig, int &spare) {
     void *addresses[] = {findSymbol("libGLESv3.so", name), findSymbol("libGLESv2.so", name)};
     for (void *address : addresses) {
@@ -119,7 +108,7 @@ void hookAll(const char *name, void *replacement, void **orig, int &spare) {
     }
 }
 
-}  // namespace
+}
 
 void installTextureHooks() {
     if (config().anisotropy <= 1 && !config().trilinear) {
@@ -133,4 +122,4 @@ void installTextureHooks() {
     hookAll("glSamplerParameterf", (void *) my_glSamplerParameterf, (void **) &orig_glSamplerParameterf, spare);
 }
 
-}  // namespace fx
+}

@@ -14,10 +14,6 @@ import java.lang.reflect.Proxy;
 
 import top.niunaijun.blackbox.utils.Slog;
 
-/**
- * In-game controls for ShaderFx: a quick 3-finger tap toggles the effect, a 4-finger tap
- * switches preset. Touches are only observed, never consumed, so the game still receives them.
- */
 final class ShaderFxGestures implements Application.ActivityLifecycleCallbacks {
     private static final String TAG = "ShaderFx";
     private static final long MAX_TAP_MS = 500;
@@ -28,6 +24,8 @@ final class ShaderFxGestures implements Application.ActivityLifecycleCallbacks {
 
     @Override
     public void onActivityResumed(Activity activity) {
+        ShaderFxBossTimers.onActivityResumed(activity);
+        ShaderFxDiscord.onGameForeground(activity, true);
         Window window = activity.getWindow();
         if (window == null) return;
         Window.Callback current = window.getCallback();
@@ -60,6 +58,7 @@ final class ShaderFxGestures implements Application.ActivityLifecycleCallbacks {
             if ("dispatchTouchEvent".equals(method.getName()) && args != null
                     && args.length == 1 && args[0] instanceof MotionEvent) {
                 try {
+                    if (ShaderFxMacro.onRealTouch(activity, (MotionEvent) args[0])) return true;
                     observe((MotionEvent) args[0]);
                 } catch (Throwable t) {
                     Slog.w(TAG, "gesture handling failed: " + t);
@@ -83,7 +82,9 @@ final class ShaderFxGestures implements Application.ActivityLifecycleCallbacks {
                     break;
                 case MotionEvent.ACTION_UP:
                     if (event.getEventTime() - downTime <= MAX_TAP_MS) {
-                        if (maxPointers == 3) {
+                        if (maxPointers == 3 && ShaderFxMacro.isRunning()) {
+                            activity.runOnUiThread(ShaderFxMacro::stop);
+                        } else if (maxPointers == 3) {
                             activity.runOnUiThread(() -> ShaderFxMenu.toggle(activity));
                         } else if (maxPointers == 4) {
                             boolean on = ShaderFxNative.toggle();
@@ -115,6 +116,8 @@ final class ShaderFxGestures implements Application.ActivityLifecycleCallbacks {
 
     @Override
     public void onActivityPaused(Activity activity) {
+        ShaderFxMacro.onActivityPaused(activity);
+        ShaderFxDiscord.onGameForeground(activity, false);
     }
 
     @Override

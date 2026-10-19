@@ -16,7 +16,6 @@ import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-/** Reads and edits the ShaderFx config and preset files for the in-game menu. */
 final class ShaderFxFiles {
     static final String DIR = "/sdcard/Download/ShaderFx";
     private static final File CONFIG = new File(DIR, "config.txt");
@@ -26,7 +25,6 @@ final class ShaderFxFiles {
     private ShaderFxFiles() {
     }
 
-    /** A tunable `const float` in a preset file. */
     static final class Param {
         final String name;
         final float value;
@@ -40,7 +38,6 @@ final class ShaderFxFiles {
     }
 
     static String read(File file) {
-        // Read until EOF rather than trusting length(): sysfs files report 0 or 4096.
         try (InputStream in = new FileInputStream(file)) {
             java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
             byte[] buf = new byte[8192];
@@ -61,7 +58,6 @@ final class ShaderFxFiles {
         }
     }
 
-    // ---- config.txt
 
     static Map<String, String> readConfig() {
         Map<String, String> values = new LinkedHashMap<>();
@@ -76,7 +72,6 @@ final class ShaderFxFiles {
         return values;
     }
 
-    /** Sets key=value, keeping comments and the order of the file. */
     static void setConfig(String key, String value) {
         String text = read(CONFIG);
         if (text == null) text = "";
@@ -90,7 +85,6 @@ final class ShaderFxFiles {
         write(CONFIG, text);
     }
 
-    // ---- presets
 
     static File presetFile(String preset) {
         return new File(DIR, preset + ".frag");
@@ -146,7 +140,6 @@ final class ShaderFxFiles {
         return names;
     }
 
-    /** Battery temperature in °C, or NaN when it can't be read. */
     static float batteryTemperature() {
         String[] paths = {"/sys/class/power_supply/battery/temp", "/sys/class/power_supply/battery/batt_temp"};
         for (String path : paths) {
