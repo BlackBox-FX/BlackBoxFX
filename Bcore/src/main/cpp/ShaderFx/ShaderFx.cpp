@@ -72,6 +72,166 @@ vec3 applyLut(vec3 c) {
 #line 1
 )";
 
+// FXAA (after Timothy Lottes' FXAA 3.11 "quality" variant): finds high-contrast edges by luma,
+// walks along them to estimate where the stair-step ends, and blends across the edge.
+// Always samples mip level 0, since the scene texture may carry mipmaps.
+const char *kFxaaShader = R"(#version 300 es
+precision highp float;
+in vec2 vUv;
+out vec4 fragColor;
+uniform sampler2D uSrc;
+uniform vec2 uSrcTexel;
+
+const float EDGE_THRESHOLD     = 0.125;   // minimum local contrast to count as an edge
+const float EDGE_THRESHOLD_MIN = 0.0312;  // ignore dark areas below this contrast
+const float SUBPIX             = 0.75;    // sub-pixel aliasing removal (0 = off, 1 = softest)
+const int   SEARCH_STEPS       = 10;
+const float STEP_SIZES[10] = float[10](1.0, 1.0, 1.0, 1.0, 1.5, 2.0, 2.0, 2.0, 4.0, 8.0);
+
+float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+vec3 tap(vec2 uv) { return textureLod(uSrc, uv, 0.0).rgb; }
+float lumaAt(vec2 uv) { return luma(tap(uv)); }
+
+void main() {
+    vec2 px = uSrcTexel;
+    vec3 rgbM = tap(vUv);
+    float lM = luma(rgbM);
+    float lN = lumaAt(vUv + vec2(0.0,  px.y));
+    float lS = lumaAt(vUv + vec2(0.0, -px.y));
+    float lE = lumaAt(vUv + vec2( px.x, 0.0));
+    float lW = lumaAt(vUv + vec2(-px.x, 0.0));
+    float lMin = min(lM, min(min(lN, lS), min(lE, lW)));
+    float lMax = max(lM, max(max(lN, lS), max(lE, lW)));
+    float range = lMax - lMin;
+    if (range < max(EDGE_THRESHOLD_MIN, lMax * EDGE_THRESHOLD)) {
+        fragColor = vec4(rgbM, 1.0);
+        return;
+    }
+
+    float lNE = lumaAt(vUv + vec2( px.x,  px.y));
+    float lNW = lumaAt(vUv + vec2(-px.x,  px.y));
+    float lSE = lumaAt(vUv + vec2( px.x, -px.y));
+    float lSW = lumaAt(vUv + vec2(-px.x, -px.y));
+
+    // Sub-pixel blend amount from the 3x3 neighbourhood.
+    float avg = (2.0 * (lN + lS + lE + lW) + lNE + lNW + lSE + lSW) / 12.0;
+    float subpix = clamp(abs(avg - lM) / range, 0.0, 1.0);
+    subpix = smoothstep(0.0, 1.0, subpix);
+    subpix = subpix * subpix * SUBPIX;
+
+    // Is the edge horizontal or vertical?
+    float edgeH = abs(lNW + lNE - 2.0 * lN) + 2.0 * abs(lW + lE - 2.0 * lM) + abs(lSW + lSE - 2.0 * lS);
+    float edgeV = abs(lNW + lSW - 2.0 * lW) + 2.0 * abs(lN + lS - 2.0 * lM) + abs(lNE + lSE - 2.0 * lE);
+    bool horizontal = edgeH >= edgeV;
+
+    float l1 = horizontal ? lS : lW;
+    float l2 = horizontal ? lN : lE;
+    float g1 = abs(l1 - lM);
+    float g2 = abs(l2 - lM);
+    bool side1 = g1 >= g2;
+    float gradScaled = 0.25 * max(g1, g2);
+    float stepLen = horizontal ? px.y : px.x;
+    float lLocalAvg;
+    if (side1) {
+        stepLen = -stepLen;
+        lLocalAvg = 0.5 * (l1 + lM);
+    } else {
+        lLocalAvg = 0.5 * (l2 + lM);
+    }
+
+    vec2 uv = vUv;
+    if (horizontal) uv.y += stepLen * 0.5; else uv.x += stepLen * 0.5;
+    vec2 off = horizontal ? vec2(px.x, 0.0) : vec2(0.0, px.y);
+
+    // Walk both directions along the edge until the luma changes.
+    vec2 uv1 = uv - off, uv2 = uv + off;
+    float e1 = lumaAt(uv1) - lLocalAvg;
+    float e2 = lumaAt(uv2) - lLocalAvg;
+    bool done1 = abs(e1) >= gradScaled, done2 = abs(e2) >= gradScaled;
+    for (int i = 1; i < SEARCH_STEPS && !(done1 && done2); i++) {
+        if (!done1) {
+            uv1 -= off * STEP_SIZES[i];
+            e1 = lumaAt(uv1) - lLocalAvg;
+            done1 = abs(e1) >= gradScaled;
+        }
+        if (!done2) {
+            uv2 += off * STEP_SIZES[i];
+            e2 = lumaAt(uv2) - lLocalAvg;
+            done2 = abs(e2) >= gradScaled;
+        }
+    }
+
+    float d1 = horizontal ? (vUv.x - uv1.x) : (vUv.y - uv1.y);
+    float d2 = horizontal ? (uv2.x - vUv.x) : (uv2.y - vUv.y);
+    bool closer1 = d1 < d2;
+    float dMin = min(d1, d2);
+    float edgeLen = d1 + d2;
+    float pixelOffset = -dMin / edgeLen + 0.5;
+
+    // Only blend if the end we stopped at is on the correct side of the edge.
+    bool mLess = lM - lLocalAvg < 0.0;
+    bool correct = ((closer1 ? e1 : e2) < 0.0) != mLess;
+    float finalOffset = max(correct ? pixelOffset : 0.0, subpix);
+
+    vec2 fuv = vUv;
+    if (horizontal) fuv.y += finalOffset * stepLen; else fuv.x += finalOffset * stepLen;
+    fragColor = vec4(tap(fuv), 1.0);
+}
+)";
+
+// Temporal anti-aliasing without motion vectors: blend the current frame with the accumulated
+// history, but first clip the history into the colour range of the current pixel's 3x3
+// neighbourhood (mean +/- deviation, inside min/max, in YCoCg). Flicker that stays within the
+// neighbourhood's range (shimmering texels, crawling thin edges) is averaged out; anything that
+// really changed (movement) falls outside the range and is taken from the current frame, so
+// there is no ghosting.
+const char *kTaaShader = R"(#version 300 es
+precision highp float;
+in vec2 vUv;
+out vec4 fragColor;
+uniform sampler2D uCur;
+uniform sampler2D uHist;
+uniform vec2 uTexel;
+uniform float uWeight;   // weight of the current frame (1 = history ignored)
+
+vec3 toYCoCg(vec3 c) {
+    return vec3(dot(c, vec3(0.25, 0.5, 0.25)), dot(c, vec3(0.5, 0.0, -0.5)), dot(c, vec3(-0.25, 0.5, -0.25)));
+}
+vec3 fromYCoCg(vec3 c) {
+    return vec3(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z);
+}
+
+void main() {
+    vec3 cur = toYCoCg(textureLod(uCur, vUv, 0.0).rgb);
+    vec3 lo = cur, hi = cur, m1 = cur, m2 = cur * cur;
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            if (x == 0 && y == 0) continue;
+            vec3 s = toYCoCg(textureLod(uCur, vUv + vec2(float(x), float(y)) * uTexel, 0.0).rgb);
+            lo = min(lo, s);
+            hi = max(hi, s);
+            m1 += s;
+            m2 += s * s;
+        }
+    }
+    vec3 mean = m1 / 9.0;
+    vec3 sigma = sqrt(max(m2 / 9.0 - mean * mean, 0.0));
+    vec3 boxLo = max(lo, mean - 1.25 * sigma);
+    vec3 boxHi = min(hi, mean + 1.25 * sigma);
+
+    vec3 hist = toYCoCg(textureLod(uHist, vUv, 0.0).rgb);
+    // Clip towards the box centre (keeps hue better than a per-channel clamp).
+    vec3 centre = 0.5 * (boxHi + boxLo);
+    vec3 extent = max(0.5 * (boxHi - boxLo), vec3(1e-4));
+    vec3 d = hist - centre;
+    vec3 unit = abs(d / extent);
+    float m = max(unit.x, max(unit.y, unit.z));
+    if (m > 1.0) hist = centre + d / m;
+
+    fragColor = vec4(fromYCoCg(mix(hist, cur, uWeight)), 1.0);
+}
+)";
+
 const char *kBloomPrefilter = R"(#version 300 es
 precision mediump float;
 in vec2 vUv;
@@ -213,6 +373,17 @@ struct FxState {
     GLuint bloomPrefilter = 0, bloomDown = 0, bloomUp = 0;
     GLint preSrc = -1, preTexel = -1, preThreshold = -1, downSrc = -1, downTexel = -1,
           upSrc = -1, upTexel = -1, upRadius = -1;
+    GLuint fxaaProgram = 0;
+    GLint fxaaSrc = -1, fxaaTexel = -1;
+    Target fxaa;
+    GLenum fxaaFormat = 0;
+    bool fxaaBroken = false;
+    GLuint taaProgram = 0;
+    GLint taaCur = -1, taaHist = -1, taaTexel = -1, taaWeight = -1;
+    Target taa[2];
+    GLenum taaFormat = 0;
+    int taaIndex = 0;
+    bool taaValid = false, taaBroken = false;
     GLuint aoProgram = 0;
     GLint aoDepth = -1, aoResolution = -1, aoNear = -1, aoFar = -1, aoRadius = -1, aoThickness = -1;
     Target ao;
@@ -269,7 +440,16 @@ struct FxState {
     bool loggedActive = false;
 };
 
-thread_local FxState gFx;
+// Per-thread state behind a plain pointer: a thread_local object with a constructor needs a
+// dynamic TLS initialiser (__tls_init, emulated TLS on Android), and running that through
+// BlueStacks' ARM translator on Unity's main thread at start-up crashed intermittently.
+// A zero-initialised pointer needs no initialiser at all.
+thread_local FxState *tFxState = nullptr;
+inline FxState &fxState() {
+    if (!tFxState) tFxState = new FxState();
+    return *tFxState;
+}
+#define gFx (fxState())
 thread_local bool gInSwap = false;
 
 EGLBoolean (*orig_eglSwapBuffers)(EGLDisplay, EGLSurface) = nullptr;
@@ -665,6 +845,20 @@ bool initResources() {
     gFx.bloomDown = linkInternal(kBloomDown, "bloom downsample");
     gFx.bloomUp = linkInternal(kBloomUp, "bloom upsample");
     gFx.aoProgram = linkInternal(kAoShader, "ambient occlusion");
+    gFx.fxaaProgram = linkInternal(kFxaaShader, "fxaa");
+    gFx.fxaaSrc = glGetUniformLocation(gFx.fxaaProgram, "uSrc");
+    gFx.fxaaTexel = glGetUniformLocation(gFx.fxaaProgram, "uSrcTexel");
+    glGenTextures(1, &gFx.fxaa.texture);
+    glGenFramebuffers(1, &gFx.fxaa.fbo);
+    gFx.taaProgram = linkInternal(kTaaShader, "temporal aa");
+    gFx.taaCur = glGetUniformLocation(gFx.taaProgram, "uCur");
+    gFx.taaHist = glGetUniformLocation(gFx.taaProgram, "uHist");
+    gFx.taaTexel = glGetUniformLocation(gFx.taaProgram, "uTexel");
+    gFx.taaWeight = glGetUniformLocation(gFx.taaProgram, "uWeight");
+    for (auto &t : gFx.taa) {
+        glGenTextures(1, &t.texture);
+        glGenFramebuffers(1, &t.fbo);
+    }
     gFx.preSrc = glGetUniformLocation(gFx.bloomPrefilter, "uSrc");
     gFx.preTexel = glGetUniformLocation(gFx.bloomPrefilter, "uSrcTexel");
     gFx.preThreshold = glGetUniformLocation(gFx.bloomPrefilter, "uThreshold");
@@ -886,6 +1080,117 @@ bool ensureBloomTargets(GLint width, GLint height) {
 void drawFullscreen() {
     glBindVertexArray(gFx.vao);
     glDrawArrays(GL_TRIANGLES, 0, 3);
+}
+
+// Anti-aliases the captured scene in place: scene -> fxaa target (FXAA pass) -> blit back
+// into the scene's level 0, so bloom, AO, sky and the preset all see the smoothed image.
+void runFxaa() {
+    if (!config().fxaa || !gFx.fxaaProgram || gFx.fxaaBroken) return;
+    Target &s = gFx.scene;
+    Target &t = gFx.fxaa;
+    if (t.width != s.width || t.height != s.height || gFx.fxaaFormat != gFx.sceneFormat) {
+        GLenum format = GL_RGBA, type = GL_UNSIGNED_BYTE;
+        transferFormat(gFx.sceneFormat, format, type);
+        glBindTexture(GL_TEXTURE_2D, t.texture);
+        glTexImage2D(GL_TEXTURE_2D, 0, gFx.sceneFormat, s.width, s.height, 0, format, type, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t.fbo);
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.texture, 0);
+        if (glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+            LOGE("fxaa framebuffer incomplete, fxaa disabled for this context");
+            gFx.fxaaBroken = true;
+            return;
+        }
+        t.width = s.width;
+        t.height = s.height;
+        gFx.fxaaFormat = gFx.sceneFormat;
+        LOGI("fxaa enabled at %dx%d", t.width, t.height);
+    }
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t.fbo);
+    glViewport(0, 0, t.width, t.height);
+    glUseProgram(gFx.fxaaProgram);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, s.texture);
+    glUniform1i(gFx.fxaaSrc, 0);
+    glUniform2f(gFx.fxaaTexel, 1.0f / s.width, 1.0f / s.height);
+    drawFullscreen();
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, t.fbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s.fbo);
+    glBlitFramebuffer(0, 0, t.width, t.height, 0, 0, s.width, s.height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    GLenum err = glGetError();
+    if (err != GL_NO_ERROR) {
+        LOGE("fxaa pass failed (0x%x), fxaa disabled for this context", err);
+        gFx.fxaaBroken = true;
+    }
+}
+
+// Temporal AA (anti-shimmer): scene + taa[prev] -> taa[next] -> blit back into the scene.
+void runTaa() {
+    float strength = config().temporalAa.load();
+    if (strength <= 0.0f || !gFx.taaProgram || gFx.taaBroken) {
+        gFx.taaValid = false;
+        return;
+    }
+    Target &s = gFx.scene;
+    // History in RGBA8 (or the scene's float format): a 16-bit scene would band as it accumulates.
+    GLenum internal = (gFx.sceneFormat == GL_RGBA16F || gFx.sceneFormat == GL_R11F_G11F_B10F) ? gFx.sceneFormat
+                                                                                              : GL_RGBA8;
+    if (gFx.taa[0].width != s.width || gFx.taa[0].height != s.height || gFx.taaFormat != internal) {
+        GLenum format = GL_RGBA, type = GL_UNSIGNED_BYTE;
+        transferFormat(internal, format, type);
+        for (auto &t : gFx.taa) {
+            glBindTexture(GL_TEXTURE_2D, t.texture);
+            glTexImage2D(GL_TEXTURE_2D, 0, internal, s.width, s.height, 0, format, type, nullptr);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t.fbo);
+            glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.texture, 0);
+            if (glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+                LOGE("temporal aa framebuffer incomplete, disabled for this context");
+                gFx.taaBroken = true;
+                return;
+            }
+            t.width = s.width;
+            t.height = s.height;
+        }
+        gFx.taaFormat = internal;
+        gFx.taaValid = false;
+        LOGI("temporal aa enabled at %dx%d (strength %.2f)", s.width, s.height, strength);
+    }
+    Target &prev = gFx.taa[gFx.taaIndex];
+    Target &next = gFx.taa[gFx.taaIndex ^ 1];
+    // Weight of the current frame: 1 = no smoothing, 0.12 at full strength.
+    float weight = gFx.taaValid ? 1.0f - 0.88f * strength : 1.0f;
+
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, next.fbo);
+    glViewport(0, 0, next.width, next.height);
+    glUseProgram(gFx.taaProgram);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, s.texture);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, prev.texture);
+    glUniform1i(gFx.taaCur, 0);
+    glUniform1i(gFx.taaHist, 1);
+    glUniform2f(gFx.taaTexel, 1.0f / s.width, 1.0f / s.height);
+    glUniform1f(gFx.taaWeight, weight);
+    drawFullscreen();
+    glActiveTexture(GL_TEXTURE0);
+
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, next.fbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s.fbo);
+    glBlitFramebuffer(0, 0, next.width, next.height, 0, 0, s.width, s.height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    GLenum err = glGetError();
+    if (err != GL_NO_ERROR) {
+        LOGE("temporal aa pass failed (0x%x), disabled for this context", err);
+        gFx.taaBroken = true;
+        gFx.taaValid = false;
+        return;
+    }
+    gFx.taaIndex ^= 1;
+    gFx.taaValid = true;
 }
 
 void bloomPass(GLuint program, GLint srcLoc, GLint texelLoc, GLuint src, GLint srcW, GLint srcH, const Target &dst) {
@@ -1151,6 +1456,9 @@ void processFrame(bool beforeUi, GLint fbo, GLint rx, GLint ry, GLint width, GLi
         LOGI("depth effects use the game's camera clip planes (camera_near/camera_far are a fallback)");
     }
 
+    runFxaa();
+    runTaa();
+
     if (mips) {
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, gFx.scene.texture);
@@ -1310,6 +1618,11 @@ void onSwap() {
     EGLint width = 0, height = 0;
     eglQuerySurface(eglGetCurrentDisplay(), eglGetCurrentSurface(EGL_DRAW), EGL_WIDTH, &width);
     eglQuerySurface(eglGetCurrentDisplay(), eglGetCurrentSurface(EGL_DRAW), EGL_HEIGHT, &height);
+    if (textureReplaceActive()) {
+        setRenderHooksBusy(true);
+        texReplaceFlushMips();  // mipmaps for textures the game rendered into this frame
+        setRenderHooksBusy(false);
+    }
     processFrame(false, 0, 0, 0, width, height);
     renderHooksEndFrame();
     if (gFx.context != EGL_NO_CONTEXT) endFrame();
@@ -1462,17 +1775,24 @@ __attribute__((constructor)) static void shaderfx_init() {
     fx::installDefaults();
     fx::loadConfig();
 
-    fx::config().safeMode = fx::mtimeOf(fx::path("safe_mode")) >= 0;
+    fx::config().safeMode = false;  // safe mode removed: hooks are controlled by the hook_* settings
     if (fx::config().safeMode) {
         LOGW("SAFE MODE: engine, render-target and texture hooks are not installed "
              "(see Download/ShaderFx/safe_mode)");
     } else {
-        fx::installEglConfigHooks();
-        fx::installTextureHooks();
-        fx::installRenderTargetHooks();
-        fx::installRenderHooks();
+        // Each hook group can be switched off on its own (config hook_*), e.g. on an emulator
+        // where one of them is unstable, without falling back to full safe mode.
+        if (fx::config().hookEgl) fx::installEglConfigHooks();
+        if (fx::config().hookTextures) fx::installTextureHooks();
+        fx::installRenderTargetHooks();     // also carries the texture-upload hooks
+        fx::installTextureReplaceHooks();  // needs the render-target hooks above
+        if (fx::config().hookDraws) fx::installRenderHooks();
+        LOGI("hook groups: egl %d textures %d render_targets %d draws %d | texture replacement %d",
+             (int) fx::config().hookEgl, (int) fx::config().hookTextures, (int) fx::config().hookRenderTargets,
+             (int) fx::config().hookDraws, (int) fx::textureReplaceActive());
         fx::startUnityTweaks();
-        fx::startChatBridge();
+        fx::startDetectorHooks();  // game anti-cheat detector hooks
+        fx::startWorldTweaks();  // draw limits; independent of the Unity engine tweaks
     }
 
     fx::hookFunction(fx::findSymbol("libEGL.so", "eglSwapBuffers"), (void *) fx::my_eglSwapBuffers,
@@ -1482,20 +1802,3 @@ __attribute__((constructor)) static void shaderfx_init() {
                      (void **) &fx::orig_eglSwapBuffersWithDamageKHR, "eglSwapBuffersWithDamageKHR");
 }
 
-extern "C" JNIEXPORT void JNICALL
-Java_top_niunaijun_blackbox_closecode_ShaderFxNative_chatLine(JNIEnv *env, jclass, jstring jname, jstring jtext,
-                                                               jstring jchannel) {
-    auto str = [env](jstring s) {
-        if (!s) return std::string();
-        const char *c = env->GetStringUTFChars(s, nullptr);
-        std::string out = c ? c : "";
-        if (c) env->ReleaseStringUTFChars(s, c);
-        return out;
-    };
-    fx::queueChatLine(str(jname), str(jtext), str(jchannel));
-}
-
-extern "C" JNIEXPORT jstring JNICALL
-Java_top_niunaijun_blackbox_closecode_ShaderFxNative_chatBridgeStatus(JNIEnv *env, jclass) {
-    return env->NewStringUTF(fx::chatBridgeStatus().c_str());
-}

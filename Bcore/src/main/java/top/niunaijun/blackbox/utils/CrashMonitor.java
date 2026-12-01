@@ -417,12 +417,12 @@ public class CrashMonitor {
             
             for (CrashInfo crashInfo : sCrashHistory.values()) {
                 
-                crashesByType.put(crashInfo.crashType, 
-                    crashesByType.getOrDefault(crashInfo.crashType, 0) + 1);
+                Integer byType = crashesByType.get(crashInfo.crashType);  // getOrDefault needs Android 7
+                crashesByType.put(crashInfo.crashType, (byType == null ? 0 : byType) + 1);
                 
                 
-                crashesByPackage.put(crashInfo.packageName, 
-                    crashesByPackage.getOrDefault(crashInfo.packageName, 0) + 1);
+                Integer byPackage = crashesByPackage.get(crashInfo.packageName);
+                crashesByPackage.put(crashInfo.packageName, (byPackage == null ? 0 : byPackage) + 1);
             }
             
             

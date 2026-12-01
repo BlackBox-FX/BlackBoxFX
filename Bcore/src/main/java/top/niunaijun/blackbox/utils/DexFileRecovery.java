@@ -87,7 +87,7 @@ public class DexFileRecovery {
         sRecoveryStrategies.add(new BackupRestoreStrategy());
         
         
-        sRecoveryStrategies.sort((a, b) -> Integer.compare(b.getPriority(), a.getPriority()));
+        java.util.Collections.sort(sRecoveryStrategies, (a, b) -> Integer.compare(b.getPriority(), a.getPriority()));
         
         Slog.d(TAG, "Initialized " + sRecoveryStrategies.size() + " recovery strategies");
     }

@@ -59,13 +59,19 @@ bool threadNameIs(const char *name) {
     return strcmp(current, name) == 0;
 }
 
+// The game's GL work happens on Unity's threads (UnityGfxDeviceW / UnityMain). Android draws its
+// own UI (the BlackBox menu, dialogs) with GL in the same process, on RenderThread / hwuiTask*, with
+// its own texture/framebuffer numbers - every hook must leave those alone. Cached per thread
+// (both answers; a thread named Unity* later is re-checked until it matches).
 bool isUnityThread() {
-    thread_local bool known = false;
-    if (known) return true;
+    thread_local int state = 0;  // 0 unknown, 1 Unity, -1 other (re-checked every 256 calls)
+    thread_local unsigned calls = 0;
+    if (state == 1) return true;
+    if (state == -1 && (++calls & 255) != 0) return false;
     char name[17] = {0};
     prctl(PR_GET_NAME, name, 0, 0, 0);
-    known = strncmp(name, "Unity", 5) == 0;
-    return known;
+    state = strncmp(name, "Unity", 5) == 0 ? 1 : -1;
+    return state == 1;
 }
 
 bool readFile(const std::string &file, std::string &out) {
@@ -237,6 +243,20 @@ void loadConfig() {
         int i = atoi(v.c_str());
         if (key == "enabled") c.enabled = parseBool(v);
         else if (key == "mipmaps") c.mipmaps = parseBool(v);
+        else if (key == "fxaa") c.fxaa = parseBool(v);
+        else if (key == "temporal_aa") c.temporalAa = std::max(0.0f, std::min(1.0f, f));
+        else if (key == "texture_replace") c.textureReplace = parseBool(v);
+        else if (key == "texture_dump") c.textureDump = parseBool(v);
+        else if (key == "texture_budget_mb") c.textureBudgetMb = i;
+        else if (key == "texture_rt_mips") c.textureRtMips = parseBool(v);
+        else if (key == "texture_auto_mips") c.textureAutoMips = parseBool(v);
+        else if (key == "texture_bc7") c.textureBc7 = parseBool(v);
+        else if (key == "texture_bc7_levels") c.textureBc7Levels = i;
+        else if (key == "texture_bc7_mutable") c.textureBc7Mutable = parseBool(v);
+        else if (key == "hook_egl") c.hookEgl = parseBool(v);
+        else if (key == "hook_textures") c.hookTextures = parseBool(v);
+        else if (key == "hook_render_targets") c.hookRenderTargets = parseBool(v);
+        else if (key == "hook_draws") c.hookDraws = parseBool(v);
         else if (key == "bloom") c.bloom = parseBool(v);
         else if (key == "bloom_threshold") c.bloomThreshold = f;
         else if (key == "bloom_radius") c.bloomRadius = f;
@@ -246,11 +266,12 @@ void loadConfig() {
         else if (key == "camera_near") c.cameraNear = f;
         else if (key == "camera_far") c.cameraFar = f;
         else if (key == "stats") c.stats = parseBool(v);
+        else if (key == "debug_files") c.debugFiles = parseBool(v);
         else if (key == "color_depth") c.colorDepth = i;
         else if (key == "msaa") c.msaa = i;
         else if (key == "anisotropy") c.anisotropy = i;
         else if (key == "trilinear") c.trilinear = parseBool(v);
-        else if (key == "unity_tweaks") c.unityTweaks = parseBool(v);
+        else if (key == "unity_tweaks") c.unityTweaks = true;  // always on (the setting was removed)
         else if (key == "target_fps") c.targetFps = i;
         else if (key == "shadow_distance") c.shadowDistance = f;
         else if (key == "shadow_resolution") c.shadowResolution = i;
@@ -258,7 +279,13 @@ void loadConfig() {
         else if (key == "lod_bias") c.lodBias = f;
         else if (key == "pixel_lights") c.pixelLights = i;
         else if (key == "texture_limit") c.textureLimit = i;
-        else if (key == "thermal_guard") c.thermalGuard = parseBool(v);
+        else if (key == "world_tweaks") c.worldTweaks = parseBool(v);
+        else if (key == "world_mob_draw") c.worldMobDraw = std::max(1, i);
+        else if (key == "world_player_draw") c.worldPlayerDraw = std::max(1, i);
+        else if (key == "world_draw_mult") c.worldDrawMult = std::max(0.1f, f);
+        else if (key == "world_max_distance") c.worldMaxDistance = parseBool(v);
+        else if (key == "world_entity_distance") c.worldEntityDistance = std::max(45.0f, std::min(90.0f, f));  // 45..90 m
+        else if (key == "world_terrain_distance") c.worldTerrainDistance = f;
         else if (key == "thermal_limit") c.thermalLimit = f;
         else if (key == "preset" && !v.empty()) {
             std::lock_guard<std::mutex> g(c.lock);

@@ -15,8 +15,6 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
-import android.text.InputType;
-import android.widget.EditText;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -27,7 +25,6 @@ import android.widget.Toast;
 
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -39,23 +36,13 @@ final class ShaderFxMenu {
     private static final int ACCENT = 0xFF4FC3F7;
     private static final int CHIP = 0xFF263038;
     private static final long WRITE_INTERVAL_MS = 150;
-    private static final String TAB_GRAPHICS = "Graphics";
-    private static final String TAB_BOSSES = "Boss timers";
-    private static final String TAB_TAPPER = "Auto clicker";
-    private static final String TAB_DISCORD = "Discord";
 
     private static Dialog sDialog;
-    private static String sTab = TAB_GRAPHICS;
 
     private final Activity activity;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private Dialog dialog;
     private TextView statsView;
-    private final Map<ShaderFxBossTimers.Boss, TextView> bossStatus = new HashMap<>();
-    private List<ShaderFxDiscord.Item> discordGuilds, discordChannels;
-    private String discordError;
-    private boolean discordLoading;
-    private TextView discordStatus, discordRecent;
     private long lastWrite;
 
     private ShaderFxMenu(Activity activity) {
@@ -76,10 +63,7 @@ final class ShaderFxMenu {
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         dialog.setContentView(buildContent());
         dialog.setCanceledOnTouchOutside(false);
-        dialog.setOnDismissListener(d -> {
-            handler.removeCallbacksAndMessages(null);
-            if (!ShaderFxMacro.isCapturing()) ShaderFxMacro.hideMarkers();
-        });
+        dialog.setOnDismissListener(d -> handler.removeCallbacksAndMessages(null));
 
         Window window = dialog.getWindow();
         GradientDrawable bg = new GradientDrawable();
@@ -130,17 +114,7 @@ final class ShaderFxMenu {
         root.addView(header);
         statsView = null;
 
-        root.addView(tabBar(Arrays.asList(TAB_GRAPHICS, TAB_BOSSES, TAB_TAPPER, TAB_DISCORD), sTab, tab -> {
-            sTab = tab;
-            rebuild();
-        }));
-        bossStatus.clear();
-        discordStatus = discordRecent = null;
-        if (TAB_BOSSES.equals(sTab)) buildBossTab(root);
-        else if (TAB_TAPPER.equals(sTab)) buildTapperTab(root);
-        else if (TAB_DISCORD.equals(sTab)) buildDiscordTab(root);
-        else buildGraphicsTab(root);
-        if (!TAB_TAPPER.equals(sTab)) ShaderFxMacro.hideMarkers();
+        buildGraphicsTab(root);
 
         ScrollView scroll = new ScrollView(activity);
         scroll.addView(root);
@@ -153,20 +127,6 @@ final class ShaderFxMenu {
         root.addView(statsView);
         Map<String, String> cfg = ShaderFxFiles.readConfig();
         String preset = cfg.containsKey("preset") ? cfg.get("preset") : ShaderFxNative.currentPreset();
-
-        if (ShaderFxLaunchGuard.isSafeMode()) {
-            TextView safe = text("SAFE MODE: the game closed early twice in a row (often right after a game "
-                    + "update), so only the basic shader pass is running - no 60 fps, MSAA, texture "
-                    + "filtering, depth effects or HUD exclusion.", 13, 0xFFFFB74D);
-            safe.setPadding(0, dp(8), 0, dp(4));
-            root.addView(safe);
-            TextView leave = chip("Leave safe mode (applies next launch)", false);
-            leave.setOnClickListener(v -> {
-                ShaderFxLaunchGuard.leaveSafeMode();
-                leave.setText("Safe mode off - restart the game");
-            });
-            root.addView(leave);
-        }
 
         section(root, "General");
         root.addView(switchRow("Effects", ShaderFxNative.isEnabled(), on -> {
@@ -188,15 +148,12 @@ final class ShaderFxMenu {
                     ShaderFxNative.reload();
                 }));
         root.addView(note("Lower frame rates run cooler and save battery."));
-        root.addView(switchRow("Heat guard", !"0".equals(cfg.get("thermal_guard")), on -> {
-            ShaderFxFiles.setConfig("thermal_guard", on ? "1" : "0");
-            ShaderFxNative.reload();
-        }));
-        root.addView(slider("Heat guard limit (°C)", "Battery temperature where it steps down to 45 fps (30 fps at +2°C)",
-                38f, 48f, parse(cfg.get("thermal_limit"), 43f), 1,
-                v -> ShaderFxFiles.setConfig("thermal_limit", ShaderFxFiles.formatFloat(v))));
 
         section(root, "Effects");
+        root.addView(switchRow("Anti-aliasing (FXAA, smooths jagged edges)", !"0".equals(cfg.get("fxaa")), on -> {
+            ShaderFxFiles.setConfig("fxaa", on ? "1" : "0");
+            ShaderFxNative.reload();
+        }));
         root.addView(switchRow("Bloom", "1".equals(cfg.get("bloom")), on -> {
             ShaderFxFiles.setConfig("bloom", on ? "1" : "0");
             ShaderFxNative.reload();
@@ -218,6 +175,17 @@ final class ShaderFxMenu {
         }));
         root.addView(slider("LUT strength", null, 0f, 1f, parse(cfg.get("lut_strength"), 0.6f), 2,
                 v -> ShaderFxFiles.setConfig("lut_strength", ShaderFxFiles.formatFloat(v))));
+
+        section(root, "World");
+        root.addView(slider("Entity view distance (m)", null,
+                45f, 90f, parse(cfg.get("world_entity_distance"), 80f), 0, false,
+                v -> ShaderFxFiles.setConfig("world_entity_distance", String.valueOf(Math.round(v)))));
+        root.addView(slider("Entities drawn at once", null,
+                25f, 1000f, parse(cfg.get("world_mob_draw"), 300f), 0, false, v -> {
+                    int n = Math.round(v);
+                    ShaderFxFiles.setConfig("world_mob_draw", String.valueOf(n));
+                    ShaderFxFiles.setConfig("world_player_draw", String.valueOf(Math.min(n, 200)));
+                }));
 
         section(root, "Preset tuning: " + preset);
         List<ShaderFxFiles.Param> params = ShaderFxFiles.readParams(preset);
@@ -244,383 +212,112 @@ final class ShaderFxMenu {
                 get(cfg, "anisotropy", "16"), v -> ShaderFxFiles.setConfig("anisotropy", v)));
         root.addView(switchRow("32-bit colour", !"16".equals(cfg.get("color_depth")),
                 on -> ShaderFxFiles.setConfig("color_depth", on ? "32" : "16")));
-        root.addView(switchRow("Unity engine tweaks (fps above 30, shadows, lights)",
-                !"0".equals(cfg.get("unity_tweaks")), on -> ShaderFxFiles.setConfig("unity_tweaks", on ? "1" : "0")));
-        root.addView(note("Off = no hooks inside the game engine at all; the game keeps its own 30 fps cap."));
+        root.addView(switchRow("HD textures", !"0".equals(cfg.get("texture_replace")), on -> {
+            ShaderFxFiles.setConfig("texture_replace", on ? "1" : "0");
+            askRestartIfPending();
+        }));
+        root.addView(switchRow("Dump game textures", "1".equals(cfg.get("texture_dump")),
+                on -> ShaderFxFiles.setConfig("texture_dump", on ? "1" : "0")));
 
-        root.addView(note("3-finger tap: open/close this menu · 4-finger tap: effects on/off\n"
+        section(root, "HD texture pack");
+        TextView hdStatus = note("Checking...");
+        root.addView(hdStatus);
+        LinearLayout hdButtons = new LinearLayout(activity);
+        root.addView(hdButtons);
+        new Thread(() -> {
+            String pack = ShaderFxHdPack.devicePack();
+            handler.post(() -> fillHdPack(hdStatus, hdButtons, pack));
+        }, "ShaderFxHdCheck").start();
+
+        root.addView(note("3-finger tap or F9: open/close this menu · 4-finger tap or F10: effects on/off\n"
                 + "Files: Download/ShaderFx"));
     }
 
 
-    private void buildBossTab(LinearLayout root) {
-        section(root, "Boss timers");
-        List<ShaderFxBossTimers.Boss> bosses = ShaderFxBossTimers.bosses();
-        if (bosses.isEmpty()) root.addView(note("No bosses yet - add one below."));
-        for (ShaderFxBossTimers.Boss boss : bosses) {
-            LinearLayout card = new LinearLayout(activity);
-            card.setOrientation(LinearLayout.VERTICAL);
-            card.setPadding(dp(12), dp(8), dp(12), dp(10));
-            GradientDrawable bg = new GradientDrawable();
-            bg.setCornerRadius(dp(12));
-            bg.setColor(0xFF1B232B);
-            card.setBackground(bg);
-
-            LinearLayout top = new LinearLayout(activity);
-            top.setGravity(Gravity.CENTER_VERTICAL);
-            TextView name = text(boss.name, 16, TEXT);
-            name.setTypeface(Typeface.DEFAULT_BOLD);
-            top.addView(name, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-            top.addView(text(boss.respawnMinutes + " min" + (boss.windowMinutes > 0
-                    ? " + " + boss.windowMinutes + " min window" : ""), 12, DIM));
-            card.addView(top);
-            TextView status = text("", 14, DIM);
-            bossStatus.put(boss, status);
-            card.addView(status);
-
-            LinearLayout actions = new LinearLayout(activity);
-            actions.addView(button("Killed now", true, () -> {
-                ShaderFxBossTimers.killed(boss);
-                updateBossStatus();
-            }));
-            actions.addView(button("Clear", false, () -> {
-                ShaderFxBossTimers.clear(boss);
-                updateBossStatus();
-            }));
-            actions.addView(button("Delete", false, () -> {
-                ShaderFxBossTimers.remove(boss);
-                rebuild();
-            }));
-            card.addView(actions);
-
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            lp.topMargin = dp(8);
-            root.addView(card, lp);
-        }
-        updateBossStatus();
-
-        section(root, "Add a boss");
-        EditText name = input("Boss name", false);
-        root.addView(name);
-        LinearLayout numbers = new LinearLayout(activity);
-        EditText respawn = input("Respawn (min)", true);
-        EditText window = input("Window (min, optional)", true);
-        LinearLayout.LayoutParams half = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
-        half.rightMargin = dp(6);
-        numbers.addView(respawn, half);
-        numbers.addView(window, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        root.addView(numbers);
-        TextView add = button("Add boss", true, () -> {
-            String n = name.getText().toString().trim();
-            int r = (int) parse(respawn.getText().toString().trim(), 0);
-            if (n.isEmpty() || r <= 0) {
-                Toast.makeText(activity, "Enter a name and a respawn time in minutes", Toast.LENGTH_SHORT).show();
-                return;
-            }
-            ShaderFxBossTimers.add(n, r, (int) parse(window.getText().toString().trim(), 0));
-            rebuild();
-        });
-        root.addView(add);
-        root.addView(note("Tap \"Killed now\" when the boss dies. The window is the extra time it can take to "
-                + "appear after the respawn time. You get an in-game alert when the window opens and closes.\n"
-                + "Saved in Download/ShaderFx/boss_timers.txt"));
+    // "Restart game to apply" pop-up, shown only while the change hasn't been applied yet.
+    private void askRestartIfPending() {
+        if (!ShaderFxHdPack.restartPending()) return;
+        android.app.AlertDialog d = new android.app.AlertDialog.Builder(activity,
+                android.R.style.Theme_Material_Dialog_Alert)
+                .setTitle("Restart game to apply textures")
+                .setMessage("The HD texture change takes effect when the game restarts.")
+                .setPositiveButton("Restart now", (x, w) -> {
+                    if (!ShaderFxHdPack.requestRestart(activity))
+                        Toast.makeText(activity, "Close and reopen the game to apply.", Toast.LENGTH_LONG).show();
+                })
+                .setNegativeButton("Later", null)
+                .create();
+        d.show();
     }
 
-    private void updateBossStatus() {
-        for (Map.Entry<ShaderFxBossTimers.Boss, TextView> e : bossStatus.entrySet()) {
-            TextView t = e.getValue();
-            t.setText(ShaderFxBossTimers.status(e.getKey()));
-            int state = ShaderFxBossTimers.state(e.getKey());
-            t.setTextColor(state == 2 ? 0xFF81C784 : state == 1 ? ACCENT : DIM);
-        }
-    }
-
-
-    private void buildDiscordTab(LinearLayout root) {
-        ShaderFxDiscord.init(activity);
-        section(root, "Discord");
-        if (!ShaderFxDiscord.hasToken()) {
-            root.addView(note("Reads one Discord channel and shows its messages while you play. Read only: "
-                    + "it never posts or changes anything.\n\n"
-                    + "It logs in with your own account token. That is against Discord's terms and Discord "
-                    + "can disable the account - a separate account that's only in that server is safest.\n\n"
-                    + "Your token gives full control of the account: never share it. It is stored only in "
-                    + "this app's private storage and only sent to discord.com. Changing your Discord "
-                    + "password makes it stop working."));
-            EditText token = input("Discord account token", false);
-            token.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-            root.addView(token);
-            root.addView(button(discordLoading ? "Checking…" : "Log in", true, () -> {
-                String t = token.getText().toString().trim();
-                if (t.isEmpty() || discordLoading) return;
-                discordLoading = true;
-                discordError = null;
-                ShaderFxDiscord.setToken(t);
-                ShaderFxDiscord.verify((name, error) -> {
-                    discordLoading = false;
-                    if (error != null) {
-                        ShaderFxDiscord.logout();
-                        discordError = error;
-                    }
-                    rebuildIfShowing();
-                });
-                rebuild();
-            }));
-            if (discordError != null) root.addView(text(discordError, 13, 0xFFFF6B6B));
-            return;
-        }
-
-        LinearLayout account = new LinearLayout(activity);
-        account.setGravity(Gravity.CENTER_VERTICAL);
-        String user = ShaderFxDiscord.user();
-        account.addView(text(user.isEmpty() ? "Logged in" : "Logged in as " + user, 15, TEXT),
-                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        account.addView(button("Log out", false, () -> {
-            ShaderFxDiscord.logout();
-            discordGuilds = discordChannels = null;
-            discordError = null;
-            rebuild();
-        }));
-        root.addView(account);
-        root.addView(switchRow("Show channel messages in game", ShaderFxDiscord.enabled(), ShaderFxDiscord::setEnabled));
-        String bridge;
-        try {
-            bridge = ShaderFxNative.chatBridgeStatus();
-        } catch (Throwable e) {
-            bridge = "off: ShaderFx not loaded";
-        }
-        root.addView(text("Game chat: " + ("ready".equals(bridge) ? "connected"
-                : "starting".equals(bridge) ? "starting…" : bridge), 13,
-                "ready".equals(bridge) ? 0xFF81C784 : bridge.startsWith("off") ? 0xFFFF6B6B : DIM));
-        List<String> channelNames = Arrays.asList("System", "Clan", "Group", "Global", "Local");
-        List<String> channelKeys = Arrays.asList("SYSTEM", "GUILD", "TEAM", "GLOBAL", "LOCAL");
-        int current = Math.max(0, channelKeys.indexOf(ShaderFxDiscord.chatChannel()));
-        root.addView(chooser("Show in game chat channel", channelNames, channelNames.get(current),
-                name -> ShaderFxDiscord.setChatChannel(channelKeys.get(channelNames.indexOf(name)))));
-        root.addView(note("Uses that channel's colour. If you hide a channel in the game's chat settings, "
-                + "Discord lines in it are hidden too."));
-
-        section(root, "Channel");
-        String guild = ShaderFxDiscord.guildName();
-        String channel = ShaderFxDiscord.channelName();
-        root.addView(text("Server: " + (guild.isEmpty() ? "none" : guild), 15, TEXT));
-        if (discordGuilds == null) {
-            root.addView(button(discordLoading ? "Loading…" : "Choose server", guild.isEmpty(), () -> {
-                if (discordLoading) return;
-                discordLoading = true;
-                ShaderFxDiscord.guilds((items, error) -> {
-                    discordLoading = false;
-                    discordGuilds = items;
-                    discordError = error;
-                    rebuildIfShowing();
-                });
-                rebuild();
-            }));
+    // HD texture pack: offline install from the parts the player downloaded into Download/.
+    private void fillHdPack(TextView status, LinearLayout buttons, String pack) {
+        buttons.removeAllViews();
+        int installed = ShaderFxHdPack.installedCount();
+        StringBuilder sb = new StringBuilder(installed > 0 ? installed + " HD textures installed." : "Not installed.");
+        if (ShaderFxHdPack.restartPending()) sb.append(" Restart the game to apply.");
+        ShaderFxHdPack.Found found = null;
+        if (pack == null || "none".equals(pack)) {
+            sb.append("\nThis device's graphics can't use the HD pack.");
         } else {
-            root.addView(itemList(discordGuilds, ShaderFxDiscord.guildId(), item -> {
-                ShaderFxDiscord.setGuild(item);
-                discordGuilds = null;
-                discordChannels = null;
-                loadChannels(item.id);
-            }));
+            found = ShaderFxHdPack.findParts(pack);
+            sb.append("\nThis device needs the ").append(pack).append(" pack.");
+            if (found.complete()) {
+                sb.append("\nIn Download: all ").append(found.total).append(" parts (")
+                        .append(ShaderFxHdPack.gb(found.bytes())).append(").");
+            } else if (!found.parts.isEmpty()) {
+                sb.append("\nIn Download: ").append(found.parts.size()).append(" of ").append(found.total)
+                        .append(" parts - download the rest.");
+            } else if (installed == 0) {
+                sb.append("\nDownload every BlackBoxFX-HD-").append(pack).append("-part file into Download.");
+            }
+            if (ShaderFxHdPack.otherPackPresent(pack)) sb.append("\nThe other pack in Download won't work here.");
         }
-        if (!guild.isEmpty()) {
-            root.addView(text("Channel: " + (channel.isEmpty() ? "none" : "#" + channel), 15, TEXT));
-            if (discordChannels == null) {
-                root.addView(button(discordLoading ? "Loading…" : "Choose channel", channel.isEmpty(),
-                        () -> loadChannels(ShaderFxDiscord.guildId())));
-            } else {
-                root.addView(itemList(discordChannels, ShaderFxDiscord.channelId(), item -> {
-                    ShaderFxDiscord.setChannel(item);
-                    discordChannels = null;
-                    rebuild();
+        status.setText(sb);
+        if (ShaderFxHdPack.busy) return;
+        final ShaderFxHdPack.Found f = found;
+        if (f != null && f.complete()) {
+            TextView install = chip("Install HD textures", false);
+            install.setOnClickListener(v -> {
+                buttons.removeAllViews();
+                ShaderFxHdPack.install(f, (msg, finished, ok) -> handler.post(() -> {
+                    status.setText(msg);
+                    if (!finished) return;
+                    buttons.removeAllViews();
+                    if (!ok) return;
+                    askRestartIfPending();
+                    TextView del = chip("Delete downloaded parts (" + ShaderFxHdPack.gb(f.bytes()) + ")", false);
+                    del.setOnClickListener(x -> {
+                        long freed = ShaderFxHdPack.deleteParts(f);
+                        status.setText(msg + "\nDeleted the downloaded parts, " + ShaderFxHdPack.gb(freed) + " freed.");
+                        buttons.removeAllViews();
+                    });
+                    buttons.addView(del);
                 }));
-            }
-        }
-        if (discordError != null) root.addView(text(discordError, 13, 0xFFFF6B6B));
-
-        section(root, "Latest messages");
-        discordStatus = text("", 13, DIM);
-        root.addView(discordStatus);
-        discordRecent = text("", 14, TEXT);
-        discordRecent.setPadding(0, dp(4), 0, 0);
-        root.addView(discordRecent);
-        updateDiscordViews();
-        root.addView(note("Checks for new messages every 5 seconds while the game is open, and stops when "
-                + "the game goes to the background."));
-    }
-
-    private void loadChannels(String guildId) {
-        if (discordLoading) return;
-        discordLoading = true;
-        ShaderFxDiscord.channels(guildId, (items, error) -> {
-            discordLoading = false;
-            discordChannels = items;
-            discordError = error;
-            rebuildIfShowing();
-        });
-        rebuild();
-    }
-
-    private interface IntListener {
-        void on(int value);
-    }
-
-    private View msField(String label, int value, IntListener listener) {
-        LinearLayout column = new LinearLayout(activity);
-        column.setOrientation(LinearLayout.VERTICAL);
-        column.setPadding(0, dp(4), 0, 0);
-        column.addView(text(label, 13, DIM));
-        EditText field = input("ms", true);
-        field.setText(String.valueOf(value));
-        field.addTextChangedListener(new android.text.TextWatcher() {
-            @Override
-            public void beforeTextChanged(CharSequence s, int start, int count, int after) {
-            }
-
-            @Override
-            public void onTextChanged(CharSequence s, int start, int before, int count) {
-            }
-
-            @Override
-            public void afterTextChanged(android.text.Editable s) {
-                int v;
-                try {
-                    v = Integer.parseInt(s.toString().trim());
-                } catch (NumberFormatException e) {
-                    return;
-                }
-                listener.on(Math.max(10, Math.min(600_000, v)));
-                ShaderFxMacro.changed();
-            }
-        });
-        column.addView(field);
-        return column;
-    }
-
-    private void rebuildIfShowing() {
-        if (dialog != null && dialog.isShowing()) rebuild();
-    }
-
-    private void updateDiscordViews() {
-        if (discordStatus == null || discordRecent == null) return;
-        String status = ShaderFxDiscord.status();
-        discordStatus.setText(status.isEmpty() ? (ShaderFxDiscord.channelId().isEmpty()
-                ? "Pick a channel to start" : "Connecting…") : status);
-        StringBuilder lines = new StringBuilder();
-        List<ShaderFxDiscord.Message> recent = ShaderFxDiscord.recent();
-        for (int i = Math.max(0, recent.size() - 8); i < recent.size(); i++) {
-            ShaderFxDiscord.Message m = recent.get(i);
-            if (lines.length() > 0) lines.append('\n');
-            lines.append(m.author).append(": ").append(m.text);
-        }
-        discordRecent.setText(lines.length() == 0 ? "No messages yet" : lines);
-    }
-
-    private View itemList(List<ShaderFxDiscord.Item> items, String selectedId, ItemListener listener) {
-        LinearLayout column = new LinearLayout(activity);
-        column.setOrientation(LinearLayout.VERTICAL);
-        column.setPadding(0, dp(4), 0, dp(4));
-        if (items.isEmpty()) column.addView(note("Nothing to choose from."));
-        for (ShaderFxDiscord.Item item : items) {
-            boolean on = item.id.equals(selectedId);
-            TextView row = text(item.name, 15, on ? ACCENT : TEXT);
-            row.setPadding(dp(12), dp(10), dp(12), dp(10));
-            GradientDrawable bg = new GradientDrawable();
-            bg.setCornerRadius(dp(10));
-            bg.setColor(on ? 0xFF1E3A4A : 0xFF1B232B);
-            row.setBackground(bg);
-            row.setOnClickListener(v -> listener.on(item));
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            lp.topMargin = dp(4);
-            column.addView(row, lp);
-        }
-        return column;
-    }
-
-    private interface ItemListener {
-        void on(ShaderFxDiscord.Item item);
-    }
-
-
-    private void buildTapperTab(LinearLayout root) {
-        List<ShaderFxMacro.Step> steps = ShaderFxMacro.steps();
-        ShaderFxMacro.showMarkers(activity);
-        section(root, "Auto clicker");
-        if (ShaderFxMacro.isRunning()) {
-            root.addView(button("■ Stop", true, () -> {
-                ShaderFxMacro.stop();
-                rebuild();
-            }));
-        } else {
-            root.addView(button("▶ Start", true, () -> {
-                if (steps.isEmpty()) {
-                    Toast.makeText(activity, "Add at least one click point first", Toast.LENGTH_SHORT).show();
-                    return;
-                }
-                dialog.dismiss();
-                ShaderFxMacro.start(activity);
-            }));
-        }
-        int loops = ShaderFxMacro.loops();
-        root.addView(chooser("Repeat", Arrays.asList("Until stopped", "1", "5", "10", "50", "100"),
-                loops == 0 ? "Until stopped" : String.valueOf(loops),
-                v -> ShaderFxMacro.setLoops("Until stopped".equals(v) ? 0 : Integer.parseInt(v))));
-
-        section(root, "Click points (clicked in order)");
-        if (steps.isEmpty()) root.addView(note("No click points yet."));
-        for (int i = 0; i < steps.size(); i++) {
-            ShaderFxMacro.Step step = steps.get(i);
-            LinearLayout row = new LinearLayout(activity);
-            row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setPadding(0, dp(10), 0, 0);
-            TextView label = text(String.format(Locale.ROOT, "Point %d  ·  at %.0f%%, %.0f%%", i + 1,
-                    step.x * 100, step.y * 100), 15, TEXT);
-            label.setTypeface(Typeface.DEFAULT_BOLD);
-            row.addView(label, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-            row.addView(button("Remove", false, () -> {
-                ShaderFxMacro.removeStep(step);
-                rebuild();
-            }));
-            root.addView(row);
-            LinearLayout times = new LinearLayout(activity);
-            LinearLayout.LayoutParams half = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
-            half.rightMargin = dp(8);
-            times.addView(msField("Press (ms)", step.holdMs, v -> step.holdMs = v), half);
-            times.addView(msField("Pause after (ms)", step.delayMs, v -> step.delayMs = v),
-                    new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-            root.addView(times);
-        }
-
-        LinearLayout actions = new LinearLayout(activity);
-        actions.setPadding(0, dp(8), 0, 0);
-        actions.addView(button("+ Add click point", true, () -> {
-            if (ShaderFxMacro.isRunning()) return;
-            ShaderFxMacro.capture((x, y) -> {
-                ShaderFxMacro.addStep(x, y);
-                sTab = TAB_TAPPER;
-                activity.runOnUiThread(() -> new ShaderFxMenu(activity).show());
             });
-            dialog.dismiss();
-            Toast.makeText(activity, "Tap the spot the auto clicker should click", Toast.LENGTH_LONG).show();
-        }));
-        if (!steps.isEmpty()) {
-            actions.addView(button("Clear all", false, () -> {
-                ShaderFxMacro.clear();
-                rebuild();
-            }));
+            buttons.addView(install);
         }
-        root.addView(actions);
-        root.addView(note("While it runs, tap the floating bar or tap with 3 fingers to stop. It also stops "
-                + "when the game goes to the background.\nSaved in Download/ShaderFx/macro.txt"));
+        if (installed > 0) {
+            TextView remove = chip("Remove HD textures", false);
+            remove.setOnClickListener(v -> {
+                if (!"Tap again to remove".equals(remove.getText().toString())) {
+                    remove.setText("Tap again to remove");
+                    return;
+                }
+                long freed = ShaderFxHdPack.removeInstalled();
+                status.setText("HD textures removed, " + ShaderFxHdPack.gb(freed) + " freed.");
+                buttons.removeAllViews();
+                askRestartIfPending();
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.leftMargin = dp(8);
+            buttons.addView(remove, lp);
+        }
     }
 
     private void updateStats() {
         if (dialog == null || !dialog.isShowing()) return;
-        updateBossStatus();
-        updateDiscordViews();
         handler.postDelayed(this::updateStats, 1000);
         if (statsView == null) return;
         String[] s = ShaderFxNative.stats().split(";");
@@ -762,69 +459,6 @@ final class ShaderFxMenu {
         c.setPadding(dp(12), dp(6), dp(12), dp(6));
         styleChip(c, selected);
         return c;
-    }
-
-    private View tabBar(List<String> tabs, String selected, StringListener listener) {
-        LinearLayout column = new LinearLayout(activity);
-        column.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout row = new LinearLayout(activity);
-        for (String tab : tabs) {
-            boolean on = tab.equals(selected);
-            LinearLayout cell = new LinearLayout(activity);
-            cell.setOrientation(LinearLayout.VERTICAL);
-            cell.setGravity(Gravity.CENTER_HORIZONTAL);
-            TextView label = text(tab, 15, on ? ACCENT : DIM);
-            label.setGravity(Gravity.CENTER);
-            label.setPadding(dp(4), dp(10), dp(4), dp(8));
-            if (on) label.setTypeface(Typeface.DEFAULT_BOLD);
-            cell.addView(label, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-            View underline = new View(activity);
-            underline.setBackgroundColor(on ? ACCENT : 0x00000000);
-            cell.addView(underline, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(3)));
-            if (!on) cell.setOnClickListener(v -> listener.on(tab));
-            row.addView(cell, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        }
-        column.addView(row);
-        View divider = new View(activity);
-        divider.setBackgroundColor(CHIP);
-        column.addView(divider, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(8);
-        column.setLayoutParams(lp);
-        return column;
-    }
-
-    private TextView button(String label, boolean primary, Runnable action) {
-        TextView c = chip(label, primary);
-        c.setOnClickListener(v -> action.run());
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.rightMargin = dp(6);
-        lp.topMargin = dp(6);
-        c.setLayoutParams(lp);
-        return c;
-    }
-
-    private EditText input(String hint, boolean number) {
-        EditText e = new EditText(activity);
-        e.setHint(hint);
-        e.setHintTextColor(DIM);
-        e.setTextColor(TEXT);
-        e.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        e.setSingleLine(true);
-        e.setInputType(number ? InputType.TYPE_CLASS_NUMBER : InputType.TYPE_CLASS_TEXT);
-        e.setPadding(dp(12), dp(8), dp(12), dp(8));
-        GradientDrawable d = new GradientDrawable();
-        d.setCornerRadius(dp(10));
-        d.setColor(CHIP);
-        e.setBackground(d);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(6);
-        e.setLayoutParams(lp);
-        return e;
     }
 
     private void styleChip(TextView c, boolean selected) {

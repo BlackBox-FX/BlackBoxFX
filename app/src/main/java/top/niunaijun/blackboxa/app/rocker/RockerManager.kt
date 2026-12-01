@@ -179,7 +179,9 @@ object RockerManager {
     fun checkPermissions(context: Context): Boolean {
         return try {
             
-            val hasOverlayPermission = android.provider.Settings.canDrawOverlays(context)
+            // both permission checks exist from Android 6; before that the permissions are granted at install
+            val hasOverlayPermission = android.os.Build.VERSION.SDK_INT < 23 ||
+                    android.provider.Settings.canDrawOverlays(context)
             if (!hasOverlayPermission) {
                 Log.w(
                         TAG,
@@ -189,7 +191,7 @@ object RockerManager {
             }
 
             
-            val hasLocationPermission =
+            val hasLocationPermission = android.os.Build.VERSION.SDK_INT < 23 ||
                     context.checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) ==
                             android.content.pm.PackageManager.PERMISSION_GRANTED
             if (!hasLocationPermission) {

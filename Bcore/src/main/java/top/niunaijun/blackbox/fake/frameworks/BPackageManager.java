@@ -678,7 +678,7 @@ public class BPackageManager extends BlackManager<IBPackageManagerService> {
         info.dataDir = "/data/data/" + packageName;
         info.nativeLibraryDir = "/data/app-lib/" + packageName;
         info.metaData = new Bundle();
-        info.splitNames = new String[]{};
+        if (android.os.Build.VERSION.SDK_INT >= 26) info.splitNames = new String[]{};
         
         
         info.flags |= ApplicationInfo.FLAG_ALLOW_BACKUP;

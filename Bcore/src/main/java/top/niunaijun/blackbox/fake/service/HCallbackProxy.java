@@ -67,26 +67,30 @@ public class HCallbackProxy implements IInjectHook, Handler.Callback {
         return hCallback != null && hCallback != this;
     }
 
+    private static boolean isWhat(Message msg, Integer code) {
+        return code != null && msg.what == code;
+    }
+
     @Override
     public boolean handleMessage(@NonNull Message msg) {
         if (!mBeing.getAndSet(true)) {
             try {
                 if (BuildCompat.isPie()) {
-                    if (msg.what == BRActivityThreadH.get().EXECUTE_TRANSACTION()) {
+                    if (isWhat(msg, BRActivityThreadH.get().EXECUTE_TRANSACTION())) {
                         if (handleLaunchActivity(msg.obj)) {
                             getH().sendMessageAtFrontOfQueue(Message.obtain(msg));
                             return true;
                         }
                     }
                 } else {
-                    if (msg.what == BRActivityThreadH.get().LAUNCH_ACTIVITY()) {
+                    if (isWhat(msg, BRActivityThreadH.get().LAUNCH_ACTIVITY())) {
                         if (handleLaunchActivity(msg.obj)) {
                             getH().sendMessageAtFrontOfQueue(Message.obtain(msg));
                             return true;
                         }
                     }
                 }
-                if (msg.what == BRActivityThreadH.get().CREATE_SERVICE()) {
+                if (isWhat(msg, BRActivityThreadH.get().CREATE_SERVICE())) {
                     return handleCreateService(msg.obj);
                 }
                 if (mOtherCallback != null) {

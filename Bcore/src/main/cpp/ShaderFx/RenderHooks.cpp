@@ -41,11 +41,16 @@ void countDraw() {
 }
 
 void my_glBindFramebuffer(GLenum target, GLuint fbo) {
+    if (!isUnityThread()) { orig_glBindFramebuffer(target, fbo); return; }
+    // Only marks textures as drawn-into (no GL calls); their mipmaps are made at frame end.
+    if ((target == GL_FRAMEBUFFER || target == GL_DRAW_FRAMEBUFFER) && fbo != tDrawFbo && textureReplaceActive())
+        texReplaceOnFramebufferLeave(tDrawFbo);
     if (target == GL_FRAMEBUFFER || target == GL_DRAW_FRAMEBUFFER) tDrawFbo = fbo;
     orig_glBindFramebuffer(target, fbo);
 }
 
 void my_glClear(GLbitfield mask) {
+    if (!isUnityThread()) { orig_glClear(mask); return; }
     if (!tInHook && tCurrentProgram != 0 && (mask & GL_DEPTH_BUFFER_BIT)) {
         int s = slot(tDrawFbo);
         if (tDrawsSinceClear[s] >= kSceneDrawsForSnapshot && config().depthEffects) {
@@ -59,21 +64,25 @@ void my_glClear(GLbitfield mask) {
 }
 
 void my_glDrawElements(GLenum mode, GLsizei count, GLenum type, const void *indices) {
+    if (!isUnityThread()) { orig_glDrawElements(mode, count, type, indices); return; }
     countDraw();
     orig_glDrawElements(mode, count, type, indices);
 }
 
 void my_glDrawArrays(GLenum mode, GLint first, GLsizei count) {
+    if (!isUnityThread()) { orig_glDrawArrays(mode, first, count); return; }
     countDraw();
     orig_glDrawArrays(mode, first, count);
 }
 
 void my_glDrawElementsInstanced(GLenum mode, GLsizei count, GLenum type, const void *indices, GLsizei n) {
+    if (!isUnityThread()) { orig_glDrawElementsInstanced(mode, count, type, indices, n); return; }
     countDraw();
     orig_glDrawElementsInstanced(mode, count, type, indices, n);
 }
 
 void my_glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void *indices) {
+    if (!isUnityThread()) { orig_glDrawRangeElements(mode, start, end, count, type, indices); return; }
     countDraw();
     orig_glDrawRangeElements(mode, start, end, count, type, indices);
 }
@@ -83,7 +92,13 @@ struct ProgramInfo {
     bool projChecked = false;
     GLint projLoc = -1;
 };
-thread_local std::vector<ProgramInfo> tPrograms;
+// Pointer instead of a thread_local vector: no dynamic TLS initialiser (see ShaderFx.cpp).
+thread_local std::vector<ProgramInfo> *tProgramsPtr = nullptr;
+inline std::vector<ProgramInfo> &programsTls() {
+    if (!tProgramsPtr) tProgramsPtr = new std::vector<ProgramInfo>();
+    return *tProgramsPtr;
+}
+#define tPrograms (programsTls())
 thread_local EGLContext tKindContext = EGL_NO_CONTEXT;
 std::atomic<int> gUiProgramsSeen{0};
 
@@ -127,6 +142,7 @@ void noteClipPlanes(float nearPlane, float farPlane) {
 }
 
 void my_glUniform4fv(GLint location, GLsizei count, const GLfloat *value) {
+    if (!isUnityThread()) { orig_glUniform4fv(location, count, value); return; }
     if (tCurrentProgram != 0 && !tInHook && location >= 0 && value && count >= 1 &&
         tCurrentProgram < tPrograms.size()) {
         const ProgramInfo &info = tPrograms[tCurrentProgram];

@@ -15,12 +15,36 @@
 
 namespace fx {
 
+using GLenumFx = unsigned int;  // GLenum, without pulling GL headers into every file
+
 constexpr const char *kDir = "/sdcard/Download/ShaderFx";
 
 struct Config {
     std::atomic<bool> enabled{true};
     std::atomic<bool> mipmaps{true};
-    std::atomic<bool> bloom{true};
+    // Post-process anti-aliasing on the 3D scene (works on any GPU, unlike MSAA).
+    std::atomic<bool> fxaa{true};
+    // Temporal anti-aliasing strength 0..1 (0 = off): blends with previous frames, clamped to
+    // the current pixel's neighbourhood, to stop shimmering on fine detail and thin edges.
+    std::atomic<float> temporalAa{0.0f};  // off by default: blurs the image while moving
+
+    // HD texture replacement (Download/ShaderFx/textures). Applies next game launch.
+    std::atomic<bool> textureReplace{true};
+    std::atomic<bool> textureDump{false};
+    std::atomic<int> textureBudgetMb{1024};
+    std::atomic<bool> textureRtMips{true};    // mipmaps for textures the game renders into
+    std::atomic<bool> textureAutoMips{true};  // mipmaps for uploaded textures that have none
+    std::atomic<bool> textureBc7{true};       // use the BC7 .ktx replacements (else the PNGs)
+    std::atomic<int> textureBc7Levels{0};     // most BC7 mip levels uploaded (0 = all)
+    std::atomic<bool> textureBc7Mutable{false}; // upload BC7 levels with glCompressedTexImage2D
+
+    // Individual hook groups, so a device that crashes with one of them can keep the rest
+    // (safe mode turns all of them off). Apply next game launch.
+    std::atomic<bool> hookEgl{true};            // 32-bit colour / MSAA window config
+    std::atomic<bool> hookTextures{true};       // anisotropic + trilinear filtering
+    std::atomic<bool> hookRenderTargets{true};  // 32-bit / MSAA scene render targets
+    std::atomic<bool> hookDraws{true};          // HUD exclusion + depth capture
+    std::atomic<bool> bloom{false};
     std::atomic<float> bloomThreshold{0.72f};
     std::atomic<float> bloomRadius{1.0f};
     std::atomic<float> lutStrength{1.0f};
@@ -30,7 +54,8 @@ struct Config {
     std::atomic<float> cameraFar{500.0f};
     std::atomic<float> sceneNear{0}, sceneFar{0};
     std::atomic<int> sceneFbo{-1};
-    std::atomic<bool> stats{true};
+    std::atomic<bool> stats{false};      // a stats line in the system log every 5 s
+    std::atomic<bool> debugFiles{false}; // diagnostic files: textures/replaced_log.txt, world_status.txt, world_dump.txt
 
     std::atomic<int> colorDepth{32};
     std::atomic<int> msaa{4};
@@ -46,7 +71,16 @@ struct Config {
     std::atomic<int> pixelLights{4};
     std::atomic<int> textureLimit{0};
 
-    std::atomic<bool> thermalGuard{true};
+    // World draw limits (WorldFx): entities/NPCs drawn at once, players drawn, draw distance scale.
+    std::atomic<bool> worldTweaks{true};
+    std::atomic<int> worldMobDraw{300};      // game: 6..25 by quality
+    std::atomic<int> worldPlayerDraw{200};
+    std::atomic<float> worldDrawMult{3.0f};  // game: 0.5..1.5 by quality
+    std::atomic<bool> worldMaxDistance{true};
+    std::atomic<float> worldEntityDistance{80.0f};  // metres; game: 45 (server sends ~420)
+    std::atomic<float> worldTerrainDistance{600.0f};  // metres; game: max 200
+
+    std::atomic<bool> thermalGuard{false};  // heat guard removed (always off)
     std::atomic<float> thermalLimit{43.0f};
     std::atomic<int> thermalLevel{0};
     std::atomic<float> batteryTemp{NAN};
@@ -59,7 +93,7 @@ struct Config {
     std::atomic<float> lastCpuMs{0};
 
     std::mutex lock;
-    std::string preset = "beautiful";
+    std::string preset = "clarity";
     std::string lut;
 };
 
@@ -93,12 +127,29 @@ void installEglConfigHooks();
 void installTextureHooks();
 void installRenderHooks();
 void installRenderTargetHooks();
+
+// Texture replacement (TextureReplace.cpp). The two upload entry points below are called from
+// RenderTargetFx's glTexStorage2D / glTexImage2D hooks; they return true when they handled
+// the call themselves (the caller must then not call the original).
+void installTextureReplaceHooks();
+bool textureReplaceActive();
+void texReplaceMaterialize(unsigned int texture);
+bool texReplaceIsReplaced(unsigned int texture);
+void texReplaceAfterTexImage2D(GLenumFx target, int level, int internal, int w, int h, const void *data, bool screenSized);
+void texReplaceOnAttach(unsigned int fbo, unsigned int texture, int w, int h);
+void texReplaceFlushMips();
+void texReplaceOnFramebufferLeave(unsigned int fbo);
+bool texReplaceTexStorage2D(GLenumFx target, int levels, GLenumFx internal, int w, int h,
+                            void (*orig)(GLenumFx, int, GLenumFx, int, int));
+bool texReplaceTexImage2D(GLenumFx target, int level, int internal, int w, int h, int border,
+                          GLenumFx format, GLenumFx type, const void *data,
+                          void (*orig)(GLenumFx, int, int, int, int, int, GLenumFx, GLenumFx, const void *));
 bool repairFramebuffer(int fbo);
 void startUnityTweaks();
 bool unityScriptsRunning();
-void startChatBridge();
-void queueChatLine(const std::string &name, const std::string &text, const std::string &channel);
-std::string chatBridgeStatus();
+void startDetectorHooks();
+void startWorldTweaks();
+void worldTick();  // called once per game frame from CController.Update (WorldFx hooks it)
 
 void runEffectBeforeUi(int fbo, int x, int y, int width, int height);
 void captureDepthNow();

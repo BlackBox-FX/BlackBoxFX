@@ -25,3 +25,9 @@ local.properties
 /app/release/
 
 /dist/
+
+# texture pipeline work files, the game's own APKs and third-party tools - never commit
+/tools/texture_work/
+/tools/game_apk/
+/tools/realesrgan/
+/tools/__pycache__/

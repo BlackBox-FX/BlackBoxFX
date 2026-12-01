@@ -105,8 +105,27 @@ public class INotificationManagerProxy extends BinderInvocationStub {
             String tag = (String) args[getTagIndex()];
             int id = (int) args[getIdIndex()];
             Notification notification = MethodParameterUtils.getFirstParam(args, Notification.class);
+            if (isPlayServicesNag(notification)) return 0;  // dropped, see below
             BNotificationManager.get().enqueueNotificationWithTag(id, tag, notification);
             return 0;
+        }
+
+        // Google Play services is not inside the virtual space, so apps that check for it post an
+        // "Install Google Play services" notification - Celtic Heroes re-posts it every few seconds,
+        // and emulators such as BlueStacks forward each one to the desktop. Nothing can act on it
+        // here, so it is dropped.
+        static boolean isPlayServicesNag(Notification n) {
+            if (n == null) return false;
+            try {
+                if (android.os.Build.VERSION.SDK_INT >= 26) {
+                    String channel = n.getChannelId();
+                    if (channel != null && channel.startsWith("com.google.android.gms.availability")) return true;
+                }
+                CharSequence title = n.extras != null ? n.extras.getCharSequence(Notification.EXTRA_TITLE) : null;
+                return title != null && title.toString().contains("Google Play services");
+            } catch (Throwable t) {
+                return false;
+            }
         }
 
         public int getTagIndex() {

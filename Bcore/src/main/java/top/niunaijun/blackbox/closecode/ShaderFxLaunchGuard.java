@@ -24,7 +24,9 @@ final class ShaderFxLaunchGuard {
         }
         ShaderFxFiles.write(FAILURES, String.valueOf(failures));
         ShaderFxFiles.write(PENDING, packageName + " " + gameVersion + " " + System.currentTimeMillis());
-        if (failures >= FAILURES_FOR_SAFE_MODE && !SAFE_MODE.exists()) {
+        // Safe mode has been removed: never switch it on, and clear a leftover file.
+        if (SAFE_MODE.exists()) SAFE_MODE.delete();
+        if (false) {
             ShaderFxFiles.write(SAFE_MODE, "Safe mode was switched on automatically because " + failures
                     + " launches in a row of " + packageName + " (version " + gameVersion + ") ended within\n"
                     + "about 20 seconds - possibly a game update that doesn't get along with one of the deeper hooks.\n\n"
@@ -35,7 +37,7 @@ final class ShaderFxLaunchGuard {
     }
 
     static boolean isSafeMode() {
-        return SAFE_MODE.exists();
+        return false;  // safe mode removed
     }
 
     static void leaveSafeMode() {

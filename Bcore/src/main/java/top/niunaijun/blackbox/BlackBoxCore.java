@@ -1639,17 +1639,50 @@ public class BlackBoxCore extends ClientConfiguration {
     }
     
     
+    /**
+     * Fallback for Android 9/10: call VMRuntime.setHiddenApiExemptions("L")
+     * through reflection-on-reflection so the caller is treated as the boot
+     * class path. Harmless if already exempted.
+     */
+    private static void exemptHiddenApiViaMetaReflection() {
+        try {
+            java.lang.reflect.Method forName = Class.class.getDeclaredMethod("forName", String.class);
+            java.lang.reflect.Method getDeclaredMethod = Class.class.getDeclaredMethod(
+                    "getDeclaredMethod", String.class, Class[].class);
+            Class<?> vmRuntimeClass = (Class<?>) forName.invoke(null, "dalvik.system.VMRuntime");
+            java.lang.reflect.Method getRuntime = (java.lang.reflect.Method) getDeclaredMethod.invoke(
+                    vmRuntimeClass, "getRuntime", null);
+            java.lang.reflect.Method setExemptions = (java.lang.reflect.Method) getDeclaredMethod.invoke(
+                    vmRuntimeClass, "setHiddenApiExemptions", new Class[]{String[].class});
+            Object runtime = getRuntime.invoke(null);
+            setExemptions.invoke(runtime, new Object[]{new String[]{"L"}});
+            Slog.d(TAG, "HiddenAPI: exempted via meta-reflection");
+        } catch (Throwable t) {
+            Slog.w(TAG, "HiddenAPI meta-reflection failed: " + t);
+        }
+    }
+
     private void setEssentialProperties(Context context, ClientConfiguration clientConfiguration) {
         if (clientConfiguration == null) {
             throw new IllegalArgumentException("ClientConfiguration is null!");
         }
 
-        if(!NativeCore.disableHiddenApi()){
+        // The native exemption only handles API 29+, and reports success on
+        // API 28 even though Android 9 already enforces hidden API restrictions.
+        // Run the Java-side unseal there too (and whenever the native path fails).
+        boolean nativeOk = false;
+        try {
+            nativeOk = NativeCore.disableHiddenApi();
+        } catch (Throwable t) {
+            Slog.w(TAG, "Native disableHiddenApi failed: " + t.getMessage());
+        }
+        if (!nativeOk || android.os.Build.VERSION.SDK_INT == 28) {
             try {
                 Reflection.unseal(context);
             } catch (Throwable t) {
                 Slog.w(TAG, "Reflection.unseal failed: " + t.getMessage());
             }
+            exemptHiddenApiViaMetaReflection();
         }
 
         try {

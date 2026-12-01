@@ -19,8 +19,4 @@ public final class ShaderFxNative {
     public static native void reload();
 
     public static native boolean resetPreset(String name);
-
-    public static native void chatLine(String name, String text, String channel);
-
-    public static native String chatBridgeStatus();
 }

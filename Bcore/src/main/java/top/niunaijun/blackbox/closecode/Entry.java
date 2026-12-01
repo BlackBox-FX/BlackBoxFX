@@ -97,6 +97,8 @@ public class Entry {
             @Override
             public void beforeApplicationOnCreate(String packageName, String processName, android.app.Application application, int userId) {
                 if (application != null && isShaderFxPackage(packageName, application.getClassLoader())) {
+                    // PlayerPrefs dump/override (ShaderFxPrefs) is disabled: launches became unstable
+                    // in BlueStacks from the build that added it.
                     ShaderFxGestures.install(application);
                 }
             }

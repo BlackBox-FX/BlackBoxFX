@@ -444,11 +444,13 @@ public class BPackage implements Parcelable {
         }
 
         public SigningDetails(PackageParser.SigningDetails signingDetails) {
-            if (signingDetails.pastSigningCertificates == null) {
-                this.signatures = signingDetails.signatures;
-            } else {
-                this.signatures = signingDetails.pastSigningCertificates;
+            Signature[] past = null;
+            try {
+                past = signingDetails.pastSigningCertificates;
+            } catch (Throwable ignored) {
+                // Field missing or blocked (e.g. some Android 9 builds): use signatures.
             }
+            this.signatures = past == null ? signingDetails.signatures : past;
         }
 
         protected SigningDetails(Parcel in) {

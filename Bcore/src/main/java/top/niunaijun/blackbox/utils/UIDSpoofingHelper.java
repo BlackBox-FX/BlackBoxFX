@@ -31,7 +31,8 @@ public class UIDSpoofingHelper {
                 
                 PackageManager pm = context.getPackageManager();
                 if (pm != null) {
-                    int uid = pm.getPackageUid(packageName, 0);
+                    int uid = android.os.Build.VERSION.SDK_INT >= 24 ? pm.getPackageUid(packageName, 0)
+                            : pm.getApplicationInfo(packageName, 0).uid;
                     if (uid > 0) { 
                         Slog.d(TAG, "Found real UID for package " + packageName + ": " + uid);
                         return uid;

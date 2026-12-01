@@ -15,9 +15,11 @@ public class StackTraceFilter {
     }
 
     private static StackTraceElement[] filterStackTrace(StackTraceElement[] stack) {
-        return java.util.Arrays.stream(stack)
-            .filter(element -> !isSuspicious(element.getClassName()))
-            .toArray(StackTraceElement[]::new);
+        java.util.List<StackTraceElement> kept = new java.util.ArrayList<>(stack.length);  // streams need Android 7
+        for (StackTraceElement element : stack) {
+            if (!isSuspicious(element.getClassName())) kept.add(element);
+        }
+        return kept.toArray(new StackTraceElement[0]);
     }
 
     private static boolean isSuspicious(String className) {

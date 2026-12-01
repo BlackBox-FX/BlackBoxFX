@@ -3,6 +3,7 @@ package top.niunaijun.blackbox.closecode;
 import android.app.Activity;
 import android.app.Application;
 import android.os.Bundle;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.Window;
 import android.widget.Toast;
@@ -20,12 +21,22 @@ final class ShaderFxGestures implements Application.ActivityLifecycleCallbacks {
 
     static void install(Application application) {
         application.registerActivityLifecycleCallbacks(new ShaderFxGestures());
+        ShaderFxHdPack.snapshotApplied();  // what this game session loads, for "restart to apply"
+        // The Discord bridge was removed: delete the login token / settings an older version saved,
+        // and the boss timer / auto clicker / chat files it wrote.
+        try {
+            application.getSharedPreferences("shaderfx_discord", 0).edit().clear().commit();
+            if (android.os.Build.VERSION.SDK_INT >= 24) application.deleteSharedPreferences("shaderfx_discord");
+            for (String f : new String[]{"boss_timers.txt", "discord_last_message.json", "macro.txt", "chat_dump.txt",
+                    "atak_dump.txt", "actk_dump.txt", "dump_chat", "dump_atak"}) {
+                new java.io.File(ShaderFxFiles.DIR, f).delete();
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     @Override
     public void onActivityResumed(Activity activity) {
-        ShaderFxBossTimers.onActivityResumed(activity);
-        ShaderFxDiscord.onGameForeground(activity, true);
         Window window = activity.getWindow();
         if (window == null) return;
         Window.Callback current = window.getCallback();
@@ -58,10 +69,18 @@ final class ShaderFxGestures implements Application.ActivityLifecycleCallbacks {
             if ("dispatchTouchEvent".equals(method.getName()) && args != null
                     && args.length == 1 && args[0] instanceof MotionEvent) {
                 try {
-                    if (ShaderFxMacro.onRealTouch(activity, (MotionEvent) args[0])) return true;
                     observe((MotionEvent) args[0]);
                 } catch (Throwable t) {
                     Slog.w(TAG, "gesture handling failed: " + t);
+                }
+            } else if ("dispatchKeyEvent".equals(method.getName()) && args != null
+                    && args.length == 1 && args[0] instanceof KeyEvent) {
+                // Keyboard alternative to the multi-finger taps (emulators such as
+                // BlueStacks can't easily do a 3- or 4-finger tap).
+                try {
+                    if (onKey((KeyEvent) args[0])) return true;
+                } catch (Throwable t) {
+                    Slog.w(TAG, "key handling failed: " + t);
                 }
             }
             try {
@@ -69,6 +88,21 @@ final class ShaderFxGestures implements Application.ActivityLifecycleCallbacks {
             } catch (InvocationTargetException e) {
                 throw e.getCause();
             }
+        }
+
+        /** F9 = settings menu (same as 3-finger tap), F10 = effects on/off (4-finger tap). */
+        private boolean onKey(KeyEvent event) {
+            int code = event.getKeyCode();
+            if (code != KeyEvent.KEYCODE_F9 && code != KeyEvent.KEYCODE_F10) return false;
+            if (event.getAction() == KeyEvent.ACTION_UP && event.getRepeatCount() == 0) {
+                if (code == KeyEvent.KEYCODE_F9) {
+                    activity.runOnUiThread(() -> ShaderFxMenu.toggle(activity));
+                } else {
+                    boolean on = ShaderFxNative.toggle();
+                    show("ShaderFx " + (on ? "ON (" + ShaderFxNative.currentPreset() + ")" : "OFF"));
+                }
+            }
+            return true;  // swallow both DOWN and UP so the game doesn't see the key
         }
 
         private void observe(MotionEvent event) {
@@ -82,9 +116,7 @@ final class ShaderFxGestures implements Application.ActivityLifecycleCallbacks {
                     break;
                 case MotionEvent.ACTION_UP:
                     if (event.getEventTime() - downTime <= MAX_TAP_MS) {
-                        if (maxPointers == 3 && ShaderFxMacro.isRunning()) {
-                            activity.runOnUiThread(ShaderFxMacro::stop);
-                        } else if (maxPointers == 3) {
+                        if (maxPointers == 3) {
                             activity.runOnUiThread(() -> ShaderFxMenu.toggle(activity));
                         } else if (maxPointers == 4) {
                             boolean on = ShaderFxNative.toggle();
@@ -106,8 +138,44 @@ final class ShaderFxGestures implements Application.ActivityLifecycleCallbacks {
         }
     }
 
+    // Android 10+: runs before the activity's onCreate, the safest moment to set Unity's options.
+    @Override
+    public void onActivityPreCreated(Activity activity, Bundle savedInstanceState) {
+        forceGles(activity);
+    }
+
+    // Older Android: runs inside super.onCreate(), still before Unity reads its command line.
     @Override
     public void onActivityCreated(Activity activity, Bundle savedInstanceState) {
+        forceGles(activity);
+    }
+
+    /**
+     * ShaderFx works on OpenGL ES; phones that support Vulkan may otherwise get Unity's Vulkan
+     * renderer (same look, but none of the effects / HD textures). Unity reads extra command-line
+     * options from the launch intent's "unity" string; -force-gles keeps it on OpenGL ES.
+     * force_gles=0 in config.txt turns this off.
+     */
+    private static void forceGles(Activity activity) {
+        try {
+            if (!isUnityActivity(activity.getClass())) return;
+            if ("0".equals(ShaderFxFiles.readConfig().get("force_gles"))) return;
+            android.content.Intent intent = activity.getIntent();
+            if (intent == null) return;
+            String args = intent.getStringExtra("unity");
+            if (args != null && args.contains("-force-gles")) return;
+            intent.putExtra("unity", (args == null || args.isEmpty() ? "" : args + " ") + "-force-gles");
+            android.util.Log.i("ShaderFx", "Unity launch options: " + intent.getStringExtra("unity"));
+        } catch (Throwable t) {
+            Slog.w(TAG, "could not set Unity launch options: " + t);
+        }
+    }
+
+    private static boolean isUnityActivity(Class<?> c) {
+        for (; c != null; c = c.getSuperclass()) {
+            if (c.getName().startsWith("com.unity3d.player.")) return true;
+        }
+        return false;
     }
 
     @Override
@@ -116,8 +184,6 @@ final class ShaderFxGestures implements Application.ActivityLifecycleCallbacks {
 
     @Override
     public void onActivityPaused(Activity activity) {
-        ShaderFxMacro.onActivityPaused(activity);
-        ShaderFxDiscord.onGameForeground(activity, false);
     }
 
     @Override

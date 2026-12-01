@@ -86,9 +86,9 @@ public class IAttributionSourceProxy extends ClassInvocationStub {
                 if (constructor != null) {
                     constructor.setAccessible(true);
                     
-                    if (constructor.getParameterCount() == 3) {
+                    if (constructor.getParameterTypes().length == 3) {
                         return constructor.newInstance(uid, packageName, null);
-                    } else if (constructor.getParameterCount() == 2) {
+                    } else if (constructor.getParameterTypes().length == 2) {
                         return constructor.newInstance(uid, packageName);
                     } else {
                         return constructor.newInstance();

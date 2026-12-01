@@ -27,6 +27,7 @@ std::mutex gLock;
 std::set<GLuint> gScreenColorTextures;
 std::set<GLuint> gMsaaFbos;
 bool gMsaaUnsupported = false;
+bool gRtEnabled = false;  // 32-bit / MSAA render-target upgrades (hook_render_targets)
 int gLogs = 0;
 
 bool screenSized(GLsizei w, GLsizei h) {
@@ -42,7 +43,7 @@ bool screenSized(GLsizei w, GLsizei h) {
 }
 
 bool active() {
-    return !renderHooksBusy() && isUnityThread();
+    return gRtEnabled && !renderHooksBusy() && isUnityThread();
 }
 
 bool want32Bit() { return config().colorDepth >= 24; }
@@ -93,6 +94,10 @@ void my_glTexStorage2D(GLenum target, GLsizei levels, GLenum internal, GLsizei w
             gScreenColorTextures.insert(boundTexture2D());
         }
     }
+    if (textureReplaceActive() && !screenSized(w, h) &&
+        texReplaceTexStorage2D(target, levels, internal, w, h, nullptr)) {
+        return;  // storage deferred until the texture's data arrives (TextureReplace.cpp)
+    }
     orig_glTexStorage2D(target, levels, internal, w, h);
 }
 
@@ -111,7 +116,14 @@ void my_glTexImage2D(GLenum target, GLint level, GLint internal, GLsizei w, GLsi
             gScreenColorTextures.insert(boundTexture2D());
         }
     }
+    if (data != nullptr && textureReplaceActive() &&
+        texReplaceTexImage2D(target, level, internal, w, h, border, format, type, data, nullptr)) {
+        return;
+    }
     orig_glTexImage2D(target, level, internal, w, h, border, format, type, data);
+    if (textureReplaceActive() && target == GL_TEXTURE_2D && level == 0) {
+        texReplaceAfterTexImage2D(target, level, internal, w, h, data, data == nullptr && screenSized(w, h));
+    }
 }
 
 void my_glRenderbufferStorage(GLenum target, GLenum internal, GLsizei w, GLsizei h) {
@@ -195,7 +207,11 @@ void verifyOrRevert(GLenum target, const char *step) {
 }
 
 void my_glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level) {
-    if (!active() || texture == 0 || textarget != GL_TEXTURE_2D || level != 0) {
+    if (textureReplaceActive() && textarget == GL_TEXTURE_2D) {
+        if (attachment == GL_COLOR_ATTACHMENT0) texReplaceOnAttach(boundFbo(target), texture, 0, 0);
+        else texReplaceMaterialize(texture);
+    }
+    if (!active() || config().msaa <= 1 || texture == 0 || textarget != GL_TEXTURE_2D || level != 0) {
         orig_glFramebufferTexture2D(target, attachment, textarget, texture, level);
         return;
     }
@@ -279,15 +295,25 @@ bool repairFramebuffer(int fbo) {
     return true;
 }
 
+void *rtOrigTexStorage2D() { return (void *) orig_glTexStorage2D; }
+void *rtOrigTexImage2D() { return (void *) orig_glTexImage2D; }
+
 void installRenderTargetHooks() {
-    if (config().colorDepth < 24 && config().msaa <= 1) return;
+    gRtEnabled = config().hookRenderTargets && (config().colorDepth >= 24 || config().msaa > 1);
+    bool textures = config().textureReplace.load();
+    if (!gRtEnabled && !textures) return;
     int spare = 0;
+    // Texture uploads go through these two hooks for texture replacement as well.
     hookAll("glTexStorage2D", (void *) my_glTexStorage2D, (void **) &orig_glTexStorage2D, spare);
     hookAll("glTexImage2D", (void *) my_glTexImage2D, (void **) &orig_glTexImage2D, spare);
-    hookAll("glRenderbufferStorage", (void *) my_glRenderbufferStorage, (void **) &orig_glRenderbufferStorage, spare);
-    if (config().msaa > 1) {
+    if (gRtEnabled) {
+        hookAll("glRenderbufferStorage", (void *) my_glRenderbufferStorage, (void **) &orig_glRenderbufferStorage, spare);
+    }
+    if ((gRtEnabled && config().msaa > 1) || textures) {
         hookAll("glFramebufferTexture2D", (void *) my_glFramebufferTexture2D,
                 (void **) &orig_glFramebufferTexture2D, spare);
+    }
+    if (gRtEnabled && config().msaa > 1) {
         hookAll("glFramebufferRenderbuffer", (void *) my_glFramebufferRenderbuffer,
                 (void **) &orig_glFramebufferRenderbuffer, spare);
     }

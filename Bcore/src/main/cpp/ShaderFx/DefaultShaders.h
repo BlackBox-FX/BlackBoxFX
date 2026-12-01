@@ -140,7 +140,7 @@ const float DITHER       = 1.0;
     {"clarity", R"(// )" SHADERFX_PRESET_TAG R"( - clarity
 // Sharpening and a touch of colour only. The lightest preset on performance
 // (set bloom=0 and depth_effects=0 in config.txt to make it lighter still).
-const float SHARPEN      = 0.60;
+const float SHARPEN      = 1.00;
 const float GLOW         = 0.0;
 const float AO           = 0.0;
 const float AO_RADIUS    = 0.60;
@@ -207,8 +207,8 @@ packages=auto
 # ---- post-processing ----
 enabled=1
 # Any <name>.frag file in this folder can be used as a preset.
-preset=beautiful
-bloom=1
+preset=clarity
+bloom=0
 bloom_threshold=0.72
 bloom_radius=1.0
 # Colour LUT: a .cube file in this folder (bundled: warm_film.cube, teal_orange.cube). Empty = none.
@@ -216,6 +216,11 @@ lut=
 lut_strength=0.6
 # Apply effects before the game's HUD is drawn, so menus/health bars stay untouched.
 hud_exclude=1
+# FXAA: smooths jagged edges on the 3D scene (not the HUD). Works on every GPU, including
+# emulators where msaa has no effect. Cheap; can be combined with msaa.
+fxaa=1
+# Temporal anti-aliasing 0..1 (0 = off). Steadier fine detail, but softer while moving.
+temporal_aa=0
 # Use the scene depth buffer for ambient occlusion, depth of field and haze.
 depth_effects=1
 camera_near=0.3
@@ -223,13 +228,11 @@ camera_far=500
 # Needed for depth of field and haze colour; 0 saves a little GPU time.
 mipmaps=1
 # Log FPS and the effect's CPU/GPU cost every 5 seconds (adb logcat -s ShaderFx).
-stats=1
-
-# ---- heat guard ----
-# When the battery reaches thermal_limit (C) the frame rate steps down to 45 fps; 2 degrees
-# above that to 30 fps with ambient occlusion off. Steps back up once the phone cools.
-thermal_guard=1
-thermal_limit=43
+stats=0
+# Diagnostic files (textures/replaced_log.txt, world_status.txt, world_dump.txt). Troubleshooting only.
+debug_files=0
+# Keep Unity games on OpenGL ES (the effects and HD textures need it; Vulkan would skip them).
+force_gles=1
 
 # ---- rendering upgrades (applied when the game starts) ----
 # 32 = full colour instead of the game's 16-bit (removes banding). 16 = game default.
@@ -240,10 +243,36 @@ msaa=4
 anisotropy=16
 trilinear=1
 
+# ---- HD texture replacement (applied when the game starts; see textures/README.txt) ----
+# replace: textures/replace/<key>.png is shown instead of the game's texture with that key.
+texture_replace=1
+# dump: saves every texture the game loads to textures/dump/<key>.ktx (once each).
+texture_dump=0
+# Extra GPU memory replacements may use, in MB.
+texture_budget_mb=1024
+
+# ---- World draw limits (stops NPCs/mobs/players popping in and out) ----
+# The game draws at most 6..25 creatures and a limited number of players at once, within its draw
+# distance x 0.5..1.5. These raise the limits (the server still decides who exists near you).
+world_tweaks=1
+world_mob_draw=300
+world_player_draw=200
+world_draw_mult=3.0
+world_max_distance=1
+# How far away NPCs / mobs / players are still drawn, in metres: 45 (game) to 90.
+world_entity_distance=80
+# How far terrain, buildings and scenery are drawn, in metres (game: at most 200).
+world_terrain_distance=600
+
+# ---- hook groups (applied when the game starts) ----
+# Each can be turned off on its own if a device/emulator is unstable with it, instead of
+# using safe mode (which turns all of them off).
+hook_egl=1
+hook_textures=1
+hook_render_targets=1
+hook_draws=1
+
 # ---- Unity quality settings (re-applied every few seconds; -1/0 = game default) ----
-# Master switch: 0 installs no hooks inside the Unity engine at all (safest; the game then
-# keeps its own frame rate, shadows and lights). Applies next game launch.
-unity_tweaks=1
 target_fps=60
 shadow_distance=120
 # 0 low, 1 medium, 2 high, 3 very high

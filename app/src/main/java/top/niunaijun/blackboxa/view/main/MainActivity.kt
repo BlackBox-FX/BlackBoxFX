@@ -348,7 +348,7 @@ class MainActivity : LoadingActivity() {
             if (fragmentList.size == userList.size) {
                 fragmentList.add(AppsFragment.newInstance(fragmentList.size))
             } else if (fragmentList.size > userList.size + 1) {
-                fragmentList.removeLast()
+                fragmentList.removeAt(fragmentList.lastIndex)  // removeLast() is Java 21 / Android 15+ only
             }
 
             mViewPagerAdapter.notifyDataSetChanged()
