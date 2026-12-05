@@ -74,5 +74,5 @@ LOCAL_C_INCLUDES += $(LOCAL_PATH)
 LOCAL_CPPFLAGS += -std=c++17 -fvisibility=hidden -fno-exceptions -fno-rtti
 LOCAL_LDFLAGS += -Wl,--gc-sections,-z,max-page-size=16384
 LOCAL_STATIC_LIBRARIES := libdobby xdl
-LOCAL_LDLIBS := -llog -lEGL -lGLESv3
+LOCAL_LDLIBS := -llog -lEGL -lGLESv3 -lz
 include $(BUILD_SHARED_LIBRARY)

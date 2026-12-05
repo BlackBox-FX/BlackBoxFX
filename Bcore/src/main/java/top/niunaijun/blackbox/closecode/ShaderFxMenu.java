@@ -323,9 +323,14 @@ final class ShaderFxMenu {
                 "addon_nameplates", cfg, PLATES);
         addonRow(list, "Damage meter", "Damage and DPS of you and the players around you", "addon_meter", cfg, METER);
         addonRow(list, "Party frames", "Your party's health, HoTs and debuffs, for healing", "addon_party", cfg, PARTY);
-        LinearLayout size = card(root, "Look");
-        slider(size, "Addon size", 0.6f, 2f, parse(cfg.get("addon_ui_scale"), 1f), 2, "x", false,
-                v -> ShaderFxFiles.setConfig("addon_ui_scale", ShaderFxFiles.formatFloat(v)));
+        note(list, "Each addon's size is in its settings (the gear).");
+    }
+
+    // "Size  1.00x": this addon's own size; the old shared size is where it starts
+    private void sizeSlider(LinearLayout card, String key, Map<String, String> cfg) {
+        float start = parse(cfg.get(key), parse(cfg.get("addon_ui_scale"), 1f));
+        slider(card, "Size", 0.5f, 2.5f, start, 2, "x", false,
+                v -> ShaderFxFiles.setConfig(key, ShaderFxFiles.formatFloat(v)));
     }
 
     private void addonRow(LinearLayout list, String name, String desc, String key, Map<String, String> cfg, int page) {
@@ -345,7 +350,7 @@ final class ShaderFxMenu {
         glp.leftMargin = dp(10);
         glp.rightMargin = dp(8);
         r.addView(gear, glp);
-        r.addView(switchView("1".equals(cfg.get(key)), on -> {
+        r.addView(switchView(!"0".equals(cfg.get(key)), on -> {  // on by default
             ShaderFxFiles.setConfig(key, on ? "1" : "0");
             ShaderFxNative.reload();
         }));
@@ -361,6 +366,7 @@ final class ShaderFxMenu {
                 on -> setLive("addon_hide_names", on));
         slider(c, "Distance", 10f, 90f, parse(cfg.get("addon_plate_distance"), 40f), 0, " m", false,
                 v -> ShaderFxFiles.setConfig("addon_plate_distance", String.valueOf(Math.round(v))));
+        sizeSlider(c, "addon_plates_scale", cfg);
         LinearLayout e = card(root, "Effects");
         toggle(e, "Only my spells on players", "Hide other players' buffs and HoTs", "1".equals(cfg.get("addon_plates_mine")),
                 on -> setLive("addon_plates_mine", on));
@@ -377,6 +383,7 @@ final class ShaderFxMenu {
                     ShaderFxFiles.setConfig("addon_meter_mode", "Healing".equals(v) ? "healing" : "damage");
                     ShaderFxNative.reload();
                 });
+        sizeSlider(m, "addon_meter_scale", cfg);
         LinearLayout c = card(root, null);
         button(c, "Reset the meter", v -> {
             ShaderFxNative.addonMeterReset();
@@ -394,6 +401,7 @@ final class ShaderFxMenu {
         LinearLayout c = card(root, "Show");
         toggle(c, "My frame when not in a party", null, !"0".equals(cfg.get("addon_party_solo")),
                 on -> setLive("addon_party_solo", on));
+        sizeSlider(c, "addon_party_scale", cfg);
         button(c, "Move them back to the start position", v -> {
             ShaderFxFiles.setConfig("addon_party_x", "0.22");
             ShaderFxFiles.setConfig("addon_party_y", "0.56");
@@ -406,6 +414,7 @@ final class ShaderFxMenu {
                 on -> setLive("addon_raid", on));
         slider(raid, "Raid range", 20f, 150f, parse(cfg.get("addon_raid_range"), 60f), 0, " m", true,
                 v -> ShaderFxFiles.setConfig("addon_raid_range", String.valueOf(Math.round(v))));
+        sizeSlider(raid, "addon_raid_scale", cfg);
         toggle(raid, "Show effects", "Up to 3 per player, harmful first", !"0".equals(cfg.get("addon_raid_effects")),
                 on -> setLive("addon_raid_effects", on));
         toggle(raid, "Only my spells", "Same as for the party frames", "1".equals(cfg.get("addon_party_mine")),

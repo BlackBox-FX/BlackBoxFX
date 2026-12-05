@@ -17,6 +17,7 @@
 #include <dlfcn.h>
 #include <pthread.h>
 #include <unistd.h>
+#include <sys/stat.h>
 
 #include <algorithm>
 #include <cmath>
@@ -26,6 +27,8 @@
 #include <vector>
 
 #include "xdl.h"
+#include <zlib.h>
+#undef far  // zlib defines it; used as a variable name below
 
 namespace fx {
 namespace {
@@ -59,6 +62,9 @@ struct Api {
     void *(*object_unbox)(void *) = nullptr;
     const void *(*class_get_type)(void *) = nullptr;
     void *(*type_get_object)(const void *) = nullptr;
+    void *(*object_get_class)(void *) = nullptr;
+    void *(*object_new)(void *) = nullptr;
+    int32_t (*class_value_size)(void *, uint32_t *) = nullptr;
 };
 Api gA;
 constexpr uint32_t kMethodStatic = 0x10;
@@ -103,6 +109,9 @@ bool loadApi(void *h) {
     ok &= load(h, "il2cpp_object_unbox", gA.object_unbox);
     load(h, "il2cpp_class_get_type", gA.class_get_type);
     load(h, "il2cpp_type_get_object", gA.type_get_object);
+    load(h, "il2cpp_object_get_class", gA.object_get_class);
+    load(h, "il2cpp_object_new", gA.object_new);
+    load(h, "il2cpp_class_value_size", gA.class_value_size);
     return ok;
 }
 
@@ -1146,6 +1155,7 @@ std::set<void *> gHiddenLabels;
 // a player's effects as overlay lines (tag 'A' = on a nameplate, 'B' = on a party frame), through
 // that addon's effect filter. Defined with the party frames.
 void appendPlayerEffects(void *list, void *owner, std::string &out, char tag);
+void wantIcon(int id);
 
 // ---- effect filters (Addons settings: which effects show) ---------------------------------------
 // Download/ShaderFx/addon_effects_plates.txt / addon_effects_party.txt: "effect name <tab> 1|0", the
@@ -1332,6 +1342,7 @@ void buildPlates(void *g) {
             snprintf(ab, sizeof(ab), "A|%s|%.1f|%.1f|%.2f|%d|%s\n", tn == gEffectTypes.end() ? "" : tn->second.c_str(),
                      std::max(0.0, left), dur, amount, gAd.tplIcon ? at<int32_t>(tpl, gAd.tplIcon) : -1, ename.c_str());
             out += ab;
+            if (gAd.tplIcon) wantIcon(at<int32_t>(tpl, gAd.tplIcon));
             shown++;
         }
     };
@@ -1467,6 +1478,7 @@ void appendPlayerEffects(void *list, void *owner, std::string &out, char tag) {
         snprintf(b, sizeof(b), "%c|%s|%.1f|%.1f|%.2f|%d|%s\n", tag, tn == gEffectTypes.end() ? "" : tn->second.c_str(),
                  std::max(0.0, left), dur, amount, gAd.tplIcon ? at<int32_t>(tpl, gAd.tplIcon) : -1, ename.c_str());
         out += b;
+        if (gAd.tplIcon) wantIcon(at<int32_t>(tpl, gAd.tplIcon));
     }
 }
 
@@ -1661,72 +1673,418 @@ void handleSelectRequest(void *g) {
     note("Can't select");
 }
 
-// Your skills -> the effects they apply (for "only my spells"). icons/status/skills.txt lines are
-// "skill id <tab> effect name <tab> skill name" (the game's skill list). Your character's skills:
-// CCharacter.m_Skills -> CSkill.m_skillTemplate -> its name field; matched by skill name.
-void refreshMyEffects(void *pl) {
-    static std::map<std::string, std::string> byName;  // skill name -> effect name
-    static bool loaded = false;
-    static size_t skillsOff = 0, tplOff = 0, nameOff = 0;
-    if (!loaded) {
-        loaded = true;
-        std::string s;
-        if (readFile(path("icons/status/skills.txt"), s)) {
-            size_t pos = 0;
-            while (pos < s.size()) {
-                size_t e = s.find('\n', pos);
-                std::string line = s.substr(pos, e == std::string::npos ? std::string::npos : e - pos);
-                pos = e == std::string::npos ? s.size() : e + 1;
-                while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();  // Windows line ends
-                size_t t1 = line.find('\t'), t2 = t1 == std::string::npos ? t1 : line.find('\t', t1 + 1);
-                if (t2 != std::string::npos) byName[line.substr(t2 + 1)] = line.substr(t1 + 1, t2 - t1 - 1);
-            }
+// ---- the player's own game data (nothing shipped) ---------------------------------------------
+// Every effect in the game: CGame.m_statusManager (CStatusEffectManager) -> effectTemplates, a
+// Dictionary<int, StatusEffectTemplate>. Your skills: CCharacter.m_Skills -> CSkill.m_skillTemplate ->
+// SkillTemplate.StatusEffectId (the effect that skill applies).
+
+// Calls fn(key, value) for each entry of a Dictionary<int, reference type>, read from its own fields.
+template<typename F>
+void dictEach(void *dict, F fn) {
+    if (!dict || !gA.object_get_class) return;
+    void *k = gA.object_get_class(dict);
+    size_t entriesOff = instOff(k, "_entries"), countOff = instOff(k, "_count");
+    if (!entriesOff) entriesOff = instOff(k, "entries");
+    if (!countOff) countOff = instOff(k, "count");
+    void *entries = entriesOff ? at<void *>(dict, entriesOff) : nullptr;
+    int count = countOff ? at<int32_t>(dict, countOff) : 0;
+    if (!entries || count <= 0) return;
+    int len = (int) at<uintptr_t>(entries, 0x18);
+    // Entry<int, T>: int hashCode, int next, int key, (pad), T value -> 24 bytes, value at +16
+    for (int i = 0; i < count && i < len && i < 20000; i++) {
+        uint8_t *e = reinterpret_cast<uint8_t *>(entries) + 0x20 + (size_t) i * 24;
+        if (*reinterpret_cast<int32_t *>(e) < 0) continue;  // a free slot
+        fn(*reinterpret_cast<int32_t *>(e + 8), *reinterpret_cast<void **>(e + 16));
+    }
+}
+
+struct GameEffect { std::string name, type, desc; int icon = -1; double duration = 0; };
+std::map<int, GameEffect> gEffectById;
+
+// Reads all effects once from the game (when in the world) and writes icons/status/catalog.txt for the
+// menu's effect lists: name <tab> icon id <tab> longest duration s (-1 permanent) <tab> type <tab> description
+void loadGameEffects(void *g) {
+    static bool done = false;
+    if (done || !g) return;
+    size_t mgrOff = instOff(gKG, "m_statusManager");
+    void *mgr = mgrOff ? at<void *>(g, mgrOff) : nullptr;
+    if (!mgr) return;
+    void *kMgr = gA.object_get_class ? gA.object_get_class(mgr) : nullptr;
+    size_t dictOff = kMgr ? instOff(kMgr, "effectTemplates") : 0;
+    void *dict = dictOff ? at<void *>(mgr, dictOff) : nullptr;
+    if (!dict) return;
+    size_t idOff = 0, descOff = 0, levelsOff = 0;
+    bool looked = false;
+    dictEach(dict, [&](int key, void *tpl) {
+        if (!tpl) return;
+        if (!looked) {
+            looked = true;
+            void *k = gA.object_get_class(tpl);
+            idOff = instOff(k, "Id");
+            descOff = instOff(k, "Description");
+            levelsOff = instOff(k, "Levels");
         }
+        GameEffect e;
+        e.name = gAd.tplName ? monoString(at<void *>(tpl, gAd.tplName)) : "";
+        e.desc = descOff ? monoString(at<void *>(tpl, descOff)) : "";
+        e.icon = gAd.tplIcon ? at<int32_t>(tpl, gAd.tplIcon) : -1;
+        auto tn = gEffectTypes.find(gAd.tplType ? at<int32_t>(tpl, gAd.tplType) : -1);
+        e.type = tn == gEffectTypes.end() ? "" : tn->second;
+        void *levels = levelsOff ? at<void *>(tpl, levelsOff) : nullptr;
+        double dmax = 0;
+        bool permanent = listCount(levels) == 0;
+        for (int i = 0, n = listCount(levels); i < n && i < 100; i++) {
+            void *lvl = listItem(levels, i);
+            double d = (lvl && gAd.lvlDuration) ? at<double>(lvl, gAd.lvlDuration) : 0;
+            if (d <= 0) permanent = true;
+            dmax = std::max(dmax, d);
+        }
+        e.duration = permanent ? -1 : dmax;
+        gEffectById[idOff ? at<int32_t>(tpl, idOff) : key] = e;
+    });
+    if (gEffectById.empty()) return;
+    done = true;
+    // one row per name (several ids share a name, e.g. armour set tiers)
+    std::map<std::string, GameEffect> byName;
+    for (auto &kv : gEffectById) {
+        const GameEffect &e = kv.second;
+        if (e.name.empty()) continue;
+        auto it = byName.find(e.name);
+        if (it == byName.end()) { byName[e.name] = e; continue; }
+        if (e.duration < 0 || it->second.duration < 0) it->second.duration = -1;
+        else it->second.duration = std::max(it->second.duration, e.duration);
+    }
+    std::string out;
+    for (auto &kv : byName) {
+        const GameEffect &e = kv.second;
+        std::string desc = e.desc.substr(0, 160);
+        for (char &ch : desc) if (ch == '\t') ch = ' ';
+        out += e.name + "\t" + std::to_string(e.icon) + "\t" +
+               std::to_string(e.duration < 0 ? -1 : (int) std::lround(e.duration)) + "\t" + e.type + "\t" + desc + "\n";
+    }
+    std::string old;
+    readFile(path("icons/status/catalog.txt"), old);
+    if (old != out) {
+        mkdir(path("icons").c_str(), 0777);
+        mkdir(path("icons/status").c_str(), 0777);
+        writeFile(path("icons/status/catalog.txt"), out);
+    }
+    LOGI("addons: %zu effects read from the game (%zu by name)%s", gEffectById.size(), byName.size(),
+         old != out ? ", effect list written" : "");
+}
+
+// Your skills -> the effects they apply (for "only my spells"), straight from the game.
+void refreshMyEffects(void *pl) {
+    static size_t skillsOff = 0, tplOff = 0, effOff = 0;
+    static bool looked = false;
+    if (!looked) {
+        looked = true;
         skillsOff = instOff(findClass("CCharacter"), "m_Skills");
         tplOff = instOff(findClass("CSkill"), "m_skillTemplate");
         size_t n = gA.image_get_class_count(gGame);
-        for (size_t i = 0; i < n && !nameOff; i++) {
+        for (size_t i = 0; i < n && !effOff; i++) {
             void *k = gA.image_get_class(gGame, i);
-            if (!k || strcmp(gA.class_get_name(k), "SkillTemplate") != 0 ||
-                strcmp(gA.class_get_namespace(k), "Balance.Model.Templates.Skills.Client") != 0)
-                continue;
-            nameOff = instOff(k, "Name");
-            for (void *c = k; c && !nameOff; c = gA.class_get_parent(c)) {  // else a string field "...name..."
-                void *it = nullptr;
-                while (void *f = gA.class_get_fields(c, &it)) {
-                    if (gA.field_get_flags(f) & (kFieldStatic | kFieldLiteral)) continue;
-                    std::string fn = gA.field_get_name(f), l = fn;
-                    for (char &ch : l) ch = (char) tolower((unsigned char) ch);
-                    if (typeName(gA.field_get_type(f)) == "System.String" && l.find("name") != std::string::npos &&
-                        l.find("icon") == std::string::npos) { nameOff = gA.field_get_offset(f); break; }
-                }
-            }
+            if (k && strcmp(gA.class_get_name(k), "SkillTemplate") == 0 &&
+                strcmp(gA.class_get_namespace(k), "Balance.Model.Templates.Skills.Client") == 0)
+                effOff = instOff(k, "StatusEffectId");
         }
-        LOGI("addons: my spells: %zu skills mapped by name, skills %zx template %zx name %zx", byName.size(), skillsOff,
-             tplOff, nameOff);
+        LOGI("addons: my spells: skills %zx template %zx effect id %zx", skillsOff, tplOff, effOff);
     }
-    if (!pl || !skillsOff || !tplOff || !nameOff || byName.empty()) return;
+    if (!pl || !skillsOff || !tplOff || !effOff || gEffectById.empty()) return;
     void *list = at<void *>(pl, skillsOff);
     std::set<std::string> mine;
-    int n = listCount(list), matched = 0;
-    for (int i = 0; i < n && i < 300; i++) {
+    for (int i = 0, n = listCount(list); i < n && i < 300; i++) {
         void *sk = listItem(list, i);
         void *tpl = sk ? at<void *>(sk, tplOff) : nullptr;
         if (!tpl) continue;
-        std::string nm = monoString(at<void *>(tpl, nameOff));
-        static int raw = 0;
-        if (raw < 8) { raw++; LOGI("addons: my spells: skill %d name '%s'", i, nm.c_str()); }
-        auto it = byName.find(nm);
-        if (it != byName.end()) { mine.insert(it->second); matched++; }
+        auto it = gEffectById.find(at<int32_t>(tpl, effOff));
+        if (it != gEffectById.end() && !it->second.name.empty()) mine.insert(it->second.name);
     }
     static int logs = 0;
-    if (logs++ < 3) {
-        std::string list_;
-        for (const auto &m : mine) list_ += m + ", ";
-        LOGI("addons: my spells: %d of %d skills apply effects: %s", matched, n, list_.substr(0, 300).c_str());
+    if (logs++ < 2) {
+        std::string s;
+        for (const auto &m : mine) s += m + ", ";
+        LOGI("addons: my spells: %zu effects: %s", mine.size(), s.substr(0, 300).c_str());
     }
     gMyEffects.swap(mine);
     gMyEffectsKnown = !gMyEffects.empty();
+}
+
+// ---- effect icons from the player's own game ----------------------------------------------------
+// The game loads an icon with ResourceLocator.LoadIcon(name) -> Sprite; the name for an effect's IconId
+// is in CSkillTemplateManager.m_skillIconNames (CGame.m_skillTemplateManager). The sprite's texture is
+// copied into a temporary RenderTexture (game textures can't be read directly), the icon's rectangle read
+// back into a new Texture2D, encoded with ImageConversion.EncodeToPNG and saved as
+// icons/status/<IconId>.png. Main thread only. Icons for effects on screen first, the rest slowly.
+
+struct IconApi {
+    bool looked = false, ok = false;
+    const void *loadIcon = nullptr, *unload = nullptr;
+    const void *spriteTex = nullptr, *spriteRect = nullptr, *texW = nullptr, *texH = nullptr;
+    const void *rtGet = nullptr, *rtRelease = nullptr, *rtActive = nullptr, *rtSetActive = nullptr;
+    const void *blit = nullptr, *t2dCtor = nullptr, *readPixels = nullptr, *getPixels = nullptr, *destroy = nullptr;
+    int rtParams = 0;  // the GetTemporary(width, height, int...) overload found; the extra ints are passed as 0
+    const void *descCtor = nullptr;  // else GetTemporary(RenderTextureDescriptor), made with its (width, height) ctor
+    int descSize = 0, descCtorParams = 0;
+    void *kTex2D = nullptr;
+} gIc;
+std::map<int, std::string> gIconNames;     // IconId -> the game's icon name
+std::set<int> gIconTried;                  // captured / failed / already on disk: never again
+std::vector<int> gIconWanted;              // on screen now, not on disk yet
+
+const void *methodWith(void *k, const char *name, int params, const char *p0 = nullptr, const char *p1 = nullptr) {
+    for (void *c = k; c; c = gA.class_get_parent(c)) {
+        void *it = nullptr;
+        while (const void *m = gA.class_get_methods(c, &it)) {
+            if (strcmp(gA.method_get_name(m), name) != 0 || (int) gA.method_get_param_count(m) != params) continue;
+            if (p0 && typeName(gA.method_get_param(m, 0)) != p0) continue;
+            if (p1 && typeName(gA.method_get_param(m, 1)) != p1) continue;
+            return m;
+        }
+    }
+    return nullptr;
+}
+
+void lookIcons(void *g) {
+    if (gIc.looked) return;
+    gIc.looked = true;
+    void *kRl = findClass("ResourceLocator");
+    gIc.loadIcon = kRl ? findMethod(kRl, "LoadIcon", 1) : nullptr;
+    if (void *kAm = findClass("AddressablesManager")) gIc.unload = methodWith(kAm, "UnloadAsset", 1);
+    const char *core = "UnityEngine.CoreModule.dll";
+    if (void *k = findClassIn(core, "UnityEngine", "Sprite")) {
+        gIc.spriteTex = findMethod(k, "get_texture", 0);
+        gIc.spriteRect = findMethod(k, "get_textureRect", 0);
+    }
+    if (void *k = findClassIn(core, "UnityEngine", "Texture")) {
+        gIc.texW = findMethod(k, "get_width", 0);
+        gIc.texH = findMethod(k, "get_height", 0);
+    }
+    if (void *k = findClassIn(core, "UnityEngine", "RenderTexture")) {
+        for (int n = 2; n <= 4 && !gIc.rtGet; n++) {  // (w, h), (w, h, depth), (w, h, depth, format)
+            void *it = nullptr;
+            while (const void *m = gA.class_get_methods(k, &it)) {
+                if (strcmp(gA.method_get_name(m), "GetTemporary") != 0 || (int) gA.method_get_param_count(m) != n) continue;
+                bool ints = true;
+                for (int i = 0; i < n; i++) {
+                    std::string t = typeName(gA.method_get_param(m, i));
+                    if (i < 2 ? t != "System.Int32" : (t != "System.Int32" && t.find("RenderTextureFormat") == std::string::npos))
+                        ints = false;
+                }
+                if (ints) { gIc.rtGet = m; gIc.rtParams = n; break; }
+            }
+        }
+        if (!gIc.rtGet) {
+            void *it = nullptr;
+            std::string seen;
+            while (const void *m = gA.class_get_methods(k, &it))
+                if (strcmp(gA.method_get_name(m), "GetTemporary") == 0) {
+                    seen += "(";
+                    for (int i = 0; i < (int) gA.method_get_param_count(m); i++) seen += typeName(gA.method_get_param(m, i)) + ",";
+                    seen += ") ";
+                }
+            LOGI("addons: icon capture: GetTemporary overloads: %s", seen.substr(0, 400).c_str());
+            void *kd = findClassIn(core, "UnityEngine", "RenderTextureDescriptor");
+            const void *getD = methodWith(k, "GetTemporary", 1, "UnityEngine.RenderTextureDescriptor");
+            if (kd && getD && gA.class_value_size) {
+                uint32_t align = 0;
+                gIc.descSize = gA.class_value_size(kd, &align);
+                std::string ctors;
+                for (int n = 2; n <= 4 && !gIc.descCtor; n++) {
+                    void *it2 = nullptr;
+                    while (const void *m = gA.class_get_methods(kd, &it2)) {
+                        if (strcmp(gA.method_get_name(m), ".ctor") != 0 || (int) gA.method_get_param_count(m) != n) continue;
+                        bool ints = true;
+                        for (int i = 0; i < n; i++) {
+                            std::string t = typeName(gA.method_get_param(m, i));
+                            if (i < 2 ? t != "System.Int32" : (t != "System.Int32" && t.find("RenderTextureFormat") == std::string::npos))
+                                ints = false;
+                        }
+                        if (ints) { gIc.descCtor = m; gIc.descCtorParams = n; break; }
+                    }
+                }
+                if (gIc.descCtor) { gIc.rtGet = getD; gIc.rtParams = -1; }
+                LOGI("addons: icon capture: descriptor size %d ctor %d params", gIc.descSize, gIc.descCtorParams);
+            }
+        }
+        gIc.rtRelease = methodWith(k, "ReleaseTemporary", 1);
+        gIc.rtActive = findMethod(k, "get_active", 0);
+        gIc.rtSetActive = findMethod(k, "set_active", 1);
+    }
+    if (void *k = findClassIn(core, "UnityEngine", "Graphics"))
+        gIc.blit = methodWith(k, "Blit", 2, "UnityEngine.Texture", "UnityEngine.RenderTexture");
+    if ((gIc.kTex2D = findClassIn(core, "UnityEngine", "Texture2D"))) {
+        gIc.t2dCtor = methodWith(gIc.kTex2D, ".ctor", 2, "System.Int32", "System.Int32");
+        gIc.readPixels = methodWith(gIc.kTex2D, "ReadPixels", 3, "UnityEngine.Rect");
+        gIc.getPixels = methodWith(gIc.kTex2D, "GetPixels32", 0);
+    }
+    if (void *k = findClassIn(core, "UnityEngine", "Object")) gIc.destroy = methodWith(k, "Destroy", 1);
+    // IconId -> name, from the game's skill template manager
+    size_t mgrOff = instOff(gKG, "m_skillTemplateManager");
+    void *mgr = (g && mgrOff) ? at<void *>(g, mgrOff) : nullptr;
+    void *kMgr = (mgr && gA.object_get_class) ? gA.object_get_class(mgr) : nullptr;
+    size_t namesOff = kMgr ? instOff(kMgr, "m_skillIconNames") : 0;
+    if (namesOff) dictEach(at<void *>(mgr, namesOff), [](int id, void *s) { gIconNames[id] = monoString(s); });
+    gIc.ok = gIc.loadIcon && gIc.spriteTex && gIc.spriteRect && gIc.texW && gIc.texH && gIc.rtGet && gIc.rtRelease &&
+             gIc.rtActive && gIc.rtSetActive && gIc.blit && gIc.t2dCtor && gIc.readPixels && gIc.getPixels &&
+             gA.object_new && !gIconNames.empty();
+    LOGI("addons: icon capture %s (%zu icon names; load %d sprite %d/%d rt %d(%d)/%d blit %d tex2d %d/%d pixels %d)",
+         gIc.ok ? "ready" : "NOT available", gIconNames.size(), !!gIc.loadIcon, !!gIc.spriteTex, !!gIc.spriteRect,
+         !!gIc.rtGet, gIc.rtParams, !!gIc.rtSetActive, !!gIc.blit, !!gIc.t2dCtor, !!gIc.readPixels, !!gIc.getPixels);
+}
+
+// RGBA pixels (rows top to bottom) -> a PNG file's bytes.
+std::string encodePng(const uint8_t *rgba, int w, int h) {
+    std::string raw;
+    raw.reserve((size_t) (w * 4 + 1) * h);
+    for (int y = 0; y < h; y++) {
+        raw += '\0';  // filter: none
+        raw.append(reinterpret_cast<const char *>(rgba) + (size_t) y * w * 4, (size_t) w * 4);
+    }
+    uLongf zlen = compressBound((uLong) raw.size());
+    std::string z(zlen, '\0');
+    if (compress2(reinterpret_cast<Bytef *>(&z[0]), &zlen, reinterpret_cast<const Bytef *>(raw.data()), (uLong) raw.size(), 9) != Z_OK)
+        return "";
+    z.resize(zlen);
+    auto be32 = [](std::string &o, uint32_t v) {
+        o += (char) (v >> 24); o += (char) (v >> 16); o += (char) (v >> 8); o += (char) v;
+    };
+    std::string png("\x89PNG\r\n\x1a\n", 8);
+    auto chunk = [&](const char *type, const std::string &data) {
+        be32(png, (uint32_t) data.size());
+        std::string td = std::string(type, 4) + data;
+        png += td;
+        be32(png, (uint32_t) crc32(0, reinterpret_cast<const Bytef *>(td.data()), (uInt) td.size()));
+    };
+    std::string ihdr;
+    be32(ihdr, (uint32_t) w);
+    be32(ihdr, (uint32_t) h);
+    ihdr += std::string("\x08\x06\x00\x00\x00", 5);  // 8 bit, RGBA
+    chunk("IHDR", ihdr);
+    chunk("IDAT", z);
+    chunk("IEND", "");
+    return png;
+}
+
+int boxedInt(void *b) { return b ? *reinterpret_cast<int32_t *>(gA.object_unbox(b)) : 0; }
+
+// One icon -> icons/status/<id>.png. Returns true when a file was written.
+bool captureIcon(int id) {
+    auto nm = gIconNames.find(id);
+    if (nm == gIconNames.end() || nm->second.empty()) return false;
+    void *nameStr = nullptr;
+    {   // a managed string for the icon name: reuse il2cpp_string_new via the runtime
+        static void *(*stringNew)(const char *) = nullptr;
+        static bool looked = false;
+        if (!looked) {
+            looked = true;
+            void *h = xdl_open("libil2cpp.so", XDL_DEFAULT);
+            if (h) load(h, "il2cpp_string_new", stringNew);
+        }
+        if (!stringNew) return false;
+        nameStr = stringNew(nm->second.c_str());
+    }
+    void *a1[1] = {nameStr};
+    void *sprite = invoke(gIc.loadIcon, nullptr, a1);
+    if (!sprite || !alive(sprite)) return false;
+    void *tex = invoke(gIc.spriteTex, sprite);
+    void *rectBox = invoke(gIc.spriteRect, sprite);
+    if (!tex || !rectBox) return false;
+    float rect[4];
+    memcpy(rect, gA.object_unbox(rectBox), sizeof(rect));  // x, y, width, height (pixels)
+    int tw = boxedInt(invoke(gIc.texW, tex)), th = boxedInt(invoke(gIc.texH, tex));
+    int w = (int) std::lround(rect[2]), h = (int) std::lround(rect[3]);
+    if (tw <= 0 || th <= 0 || w <= 0 || h <= 0 || w > 1024 || h > 1024) return false;
+    int32_t aw = tw, ah = th, zero1 = 0, zero2 = 0;
+    void *a2[4] = {&aw, &ah, &zero1, &zero2};
+    void *rt = nullptr;
+    if (gIc.rtParams > 0) rt = invoke(gIc.rtGet, nullptr, a2);
+    else if (gIc.descCtor && gIc.descSize >= 8 && gIc.descSize <= 512) {
+        // the struct is built in a plain buffer with 16 spare bytes in front: depending on the runtime, the
+        // ctor writes at the buffer or 16 bytes in (past an object header). Find where width/height landed.
+        alignas(16) uint8_t buf[16 + 512 + 16] = {};
+        void *exc = nullptr;
+        gA.runtime_invoke(gIc.descCtor, buf + 16, a2, &exc);
+        uint8_t *data = nullptr;
+        for (int off : {16, 0, 32}) {
+            if (exc) break;
+            if (memcmp(buf + off, &aw, 4) == 0 && memcmp(buf + off + 4, &ah, 4) == 0) { data = buf + off; break; }
+        }
+        static int logs = 0;
+        if (logs++ < 1) LOGI("addons: icon capture: descriptor %s (exception %d)", data ? (data == buf + 16 ? "ok" : "shifted") : "not set", !!exc);
+        if (data) {
+            void *ag[1] = {data};
+            rt = invoke(gIc.rtGet, nullptr, ag);
+        }
+    }
+    if (!rt) return false;
+    void *prev = invoke(gIc.rtActive, nullptr);
+    void *ab[2] = {tex, rt};
+    invoke(gIc.blit, nullptr, ab);
+    void *as[1] = {rt};
+    invoke(gIc.rtSetActive, nullptr, as);
+    void *t2d = gA.object_new(gIc.kTex2D);
+    bool ok = false;
+    if (t2d) {
+        int32_t cw = w, ch = h;
+        void *ac[2] = {&cw, &ch};
+        void *exc = nullptr;
+        gA.runtime_invoke(gIc.t2dCtor, t2d, ac, &exc);
+        if (!exc) {
+            int32_t dx = 0, dy = 0;
+            void *ar[3] = {rect, &dx, &dy};
+            invoke(gIc.readPixels, t2d, ar);
+            void *px = invoke(gIc.getPixels, t2d);  // Color32[]: RGBA bytes, rows bottom to top
+            int len = px ? (int) at<uintptr_t>(px, 0x18) : 0;
+            if (len == w * h) {
+                const uint8_t *src = reinterpret_cast<const uint8_t *>(px) + 0x20;
+                std::vector<uint8_t> rgba((size_t) w * h * 4);
+                for (int y = 0; y < h; y++)
+                    memcpy(&rgba[(size_t) y * w * 4], src + (size_t) (h - 1 - y) * w * 4, (size_t) w * 4);
+                std::string png = encodePng(rgba.data(), w, h);
+                if (!png.empty()) {
+                    writeFile(path("icons/status/" + std::to_string(id) + ".png"), png);
+                    ok = true;
+                }
+            }
+        }
+        if (gIc.destroy) { void *ad[1] = {t2d}; invoke(gIc.destroy, nullptr, ad); }
+    }
+    void *ap[1] = {prev};
+    invoke(gIc.rtSetActive, nullptr, ap);
+    invoke(gIc.rtRelease, nullptr, as);
+    if (gIc.unload) { void *au[1] = {sprite}; invoke(gIc.unload, nullptr, au); }
+    return ok;
+}
+
+bool iconOnDisk(int id) { return mtimeOf(path("icons/status/" + std::to_string(id) + ".png")) >= 0; }
+
+// An effect with this icon is on screen: capture it soon if it isn't on disk yet.
+void wantIcon(int id) {
+    if (id < 0 || gIconTried.count(id)) return;
+    if (std::find(gIconWanted.begin(), gIconWanted.end(), id) == gIconWanted.end()) gIconWanted.push_back(id);
+}
+
+// Per frame: one wanted icon; otherwise, a few times a second, the next one of all the game's effects.
+void iconTick(void *g, int frame) {
+    if (!g || gEffectById.empty()) return;
+    lookIcons(g);
+    if (!gIc.ok) return;
+    int id = -1;
+    if (!gIconWanted.empty()) {
+        id = gIconWanted.front();
+        gIconWanted.erase(gIconWanted.begin());
+    } else if (frame % 20 == 0) {
+        static auto next = gEffectById.begin();
+        while (next != gEffectById.end() && (next->second.icon < 0 || gIconTried.count(next->second.icon))) ++next;
+        if (next == gEffectById.end()) return;
+        id = next->second.icon;
+    }
+    if (id < 0 || gIconTried.count(id)) return;
+    gIconTried.insert(id);
+    if (iconOnDisk(id)) return;
+    static int made = 0;
+    if (captureIcon(id) && made++ < 5) LOGI("addons: icon %d (%s) saved from the game", id, gIconNames[id].c_str());
 }
 
 // The game's own party list (CUI_PartyMember entries): hidden / shown again. Hidden ones can't be
@@ -1841,8 +2199,11 @@ void addonsOnMainThread() {
         refreshFilter(gFilterParty);
         applyGameParty();
     }
-    if (frame % 300 == 2 && (config().addonPlatesMine || config().addonPlatesMineEnemies || config().addonPartyMine))
-        refreshMyEffects(pl);
+    if (frame % 300 == 2) {
+        loadGameEffects(g);  // once: every effect in the game -> the menu's effect lists
+        if (config().addonPlatesMine || config().addonPlatesMineEnemies || config().addonPartyMine) refreshMyEffects(pl);
+    }
+    if (gAddonInWorld) iconTick(g, frame);  // effect icons from the game, one at a time
     if (config().addonMeter && frame % 15 == 0) {  // a few times a second is plenty
         resolveNames(g);
         buildMeter();

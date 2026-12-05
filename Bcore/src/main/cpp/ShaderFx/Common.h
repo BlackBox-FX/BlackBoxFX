@@ -81,13 +81,13 @@ struct Config {
     std::atomic<float> worldTerrainDistance{600.0f};  // metres; game: max 200
 
     // Addons (AddonsFx in WorldFx.cpp + ShaderFxAddons.java): live on/off from the Addons tab.
-    std::atomic<bool> addonNameplates{false};
+    std::atomic<bool> addonNameplates{true};
     std::atomic<bool> addonPlatesPlayers{true};   // other players' plates
     std::atomic<bool> addonPlatesNpcs{false};     // friendly NPCs (shopkeepers, quest givers)
     std::atomic<bool> addonHideGameNames{true};   // hide the game's own name label where a plate replaces it
     std::atomic<float> addonPlateDistance{40.0f}; // metres
-    std::atomic<bool> addonMeter{false};
-    std::atomic<bool> addonParty{false};       // party frames (healing): you + party members, HoTs / debuffs
+    std::atomic<bool> addonMeter{true};
+    std::atomic<bool> addonParty{true};        // party frames (healing): you + party members, HoTs / debuffs
     std::atomic<bool> addonPartySolo{true};    // show your own frame when you're not in a party
     std::atomic<bool> addonPlatesMine{false};  // player nameplates: only effects your own skills apply
     std::atomic<bool> addonPlatesMineEnemies{false};  // enemy nameplates: only effects your own skills apply

@@ -132,7 +132,8 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
     private long nextConfigRead;
 
     // ---- drawing ------------------------------------------------------------------------------
-    private float dp;              // density x the addon size setting
+    private float dp;              // density x the size of the addon being drawn
+    private float platesDp, meterDp, partyDp, raidDp;  // each addon's own size setting
     private final float density;
     private boolean raid;          // party frames in raid mode (a grid of everyone around you)
     private boolean healMode;      // the meter shows healing done
@@ -150,7 +151,7 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
     private ShaderFxAddons(Context context) {
         super(context);
         density = context.getResources().getDisplayMetrics().density;
-        dp = density;
+        dp = platesDp = meterDp = partyDp = raidDp = density;
         stroke.setStyle(Paint.Style.STROKE);
         setWillNotDraw(false);
         setClickable(false);
@@ -204,9 +205,9 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
 
     private void readConfig() {
         Map<String, String> cfg = ShaderFxFiles.readConfig();
-        platesOn = "1".equals(cfg.get("addon_nameplates"));
-        meterOn = "1".equals(cfg.get("addon_meter"));
-        partyOn = "1".equals(cfg.get("addon_party"));
+        platesOn = !"0".equals(cfg.get("addon_nameplates"));  // addons are on unless switched off
+        meterOn = !"0".equals(cfg.get("addon_meter"));
+        partyOn = !"0".equals(cfg.get("addon_party"));
         healMode = "healing".equals(cfg.get("addon_meter_mode"));
         raidEffects = !"0".equals(cfg.get("addon_raid_effects"));
         if (dragging != 2) {
@@ -214,7 +215,11 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
             partyY = clamp(parse(cfg.get("addon_party_y"), partyY), 0f, 0.95f);
         }
         plateDistance = parse(cfg.get("addon_plate_distance"), 40f);
-        dp = density * clamp(parse(cfg.get("addon_ui_scale"), 1f), 0.6f, 2f);
+        float base = parse(cfg.get("addon_ui_scale"), 1f);  // the old shared size: each addon's default
+        platesDp = density * clamp(parse(cfg.get("addon_plates_scale"), base), 0.5f, 2.5f);
+        meterDp = density * clamp(parse(cfg.get("addon_meter_scale"), base), 0.5f, 2.5f);
+        partyDp = density * clamp(parse(cfg.get("addon_party_scale"), base), 0.5f, 2.5f);
+        raidDp = density * clamp(parse(cfg.get("addon_raid_scale"), base), 0.5f, 2.5f);
         if (dragging != 1) {
             meterX = clamp(parse(cfg.get("addon_meter_x"), meterX), 0f, 0.95f);
             meterY = clamp(parse(cfg.get("addon_meter_y"), meterY), 0f, 0.95f);
@@ -346,14 +351,19 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
     protected void onDraw(Canvas canvas) {
         int w = getWidth(), h = getHeight();
         if (platesOn) {
+            dp = platesDp;
             // far ones first so near plates draw on top; the target last of all
             Collections.sort(plates, (a, b) -> a.target != b.target ? (a.target ? 1 : -1) : Float.compare(b.dist, a.dist));
             boolean anyTarget = false;
             for (Plate p : plates) anyTarget |= p.target;
             for (Plate p : plates) drawPlate(canvas, p, w, h, anyTarget && meInCombat && !p.target);
         }
-        if (meterOn && inWorld) drawMeter(canvas, w, h);
+        if (meterOn && inWorld) {
+            dp = meterDp;
+            drawMeter(canvas, w, h);
+        }
         if (partyOn && inWorld && !party.isEmpty()) {
+            dp = raid ? raidDp : partyDp;
             if (raid) drawRaid(canvas, w, h);
             else drawParty(canvas, w, h);
         }
@@ -658,23 +668,25 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
         }
     }
 
-    // Effect icons: Download/ShaderFx/icons/status/<IconId>.png (the game's skill icons, see
-    // tools/extract_status_icons.py), loaded once each and kept.
+    // Effect icons: Download/ShaderFx/icons/status/<IconId>.png (saved from the player's own game the
+    // first time each is needed, see WorldFx.cpp captureIcon), loaded once each and kept.
     private final android.util.SparseArray<android.graphics.Bitmap> icons = new android.util.SparseArray<>();
-    private final android.util.SparseBooleanArray noIcon = new android.util.SparseBooleanArray();
+    private final android.util.SparseLongArray noIcon = new android.util.SparseLongArray();  // id -> when it was missing
     private final android.graphics.Rect iconSrc = new android.graphics.Rect();
     private final Paint iconPaint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.ANTI_ALIAS_FLAG);
 
     private android.graphics.Bitmap icon(int id) {
-        if (id < 0 || noIcon.get(id)) return null;
+        if (id < 0) return null;
         android.graphics.Bitmap b = icons.get(id);
         if (b != null) return b;
+        long now = android.os.SystemClock.uptimeMillis(), missed = noIcon.get(id, -1);
+        if (missed >= 0 && now - missed < 3000) return null;  // being saved from the game: look again shortly
         try {
             b = android.graphics.BitmapFactory.decodeFile(ShaderFxFiles.DIR + "/icons/status/" + id + ".png");
         } catch (Throwable t) {
             b = null;
         }
-        if (b == null) noIcon.put(id, true);
+        if (b == null) noIcon.put(id, now);
         else icons.put(id, b);
         return b;
     }
@@ -836,7 +848,7 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
             case MotionEvent.ACTION_MOVE:
                 if (dragging == 0) return false;
                 float dx = e.getX() - downX, dy = e.getY() - downY;
-                if (Math.abs(dx) + Math.abs(dy) > 10 * dp) moved = true;
+                if (Math.abs(dx) + Math.abs(dy) > 10 * density) moved = true;
                 if (moved && dragging != 3) {
                     float nx = clamp(startX + dx / getWidth(), 0f, 0.95f), ny = clamp(startY + dy / getHeight(), 0f, 0.95f);
                     if (dragging == 1) { meterX = nx; meterY = ny; } else { partyX = nx; partyY = ny; }
@@ -856,7 +868,7 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
                     ShaderFxFiles.setConfig(p + "y", ShaderFxFiles.formatFloat(which == 1 ? meterY : partyY));
                 } else if (which == 1 && resetRect.contains(e.getX(), e.getY())) {
                     ShaderFxNative.addonMeterReset();
-                } else if (which == 1 && e.getY() - meterRect.top < 20 * dp) {
+                } else if (which == 1 && e.getY() - meterRect.top < 20 * meterDp) {
                     segment = 1 - segment;
                     ShaderFxFiles.setConfig("addon_meter_segment", String.valueOf(segment));
                 }
