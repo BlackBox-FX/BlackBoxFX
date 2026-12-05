@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -56,6 +57,8 @@ struct Api {
     void (*free)(void *) = nullptr;
     void *(*runtime_invoke)(const void *, void *, void **, void **) = nullptr;
     void *(*object_unbox)(void *) = nullptr;
+    const void *(*class_get_type)(void *) = nullptr;
+    void *(*type_get_object)(const void *) = nullptr;
 };
 Api gA;
 constexpr uint32_t kMethodStatic = 0x10;
@@ -98,6 +101,8 @@ bool loadApi(void *h) {
     load(h, "il2cpp_free", gA.free);
     ok &= load(h, "il2cpp_runtime_invoke", gA.runtime_invoke);
     ok &= load(h, "il2cpp_object_unbox", gA.object_unbox);
+    load(h, "il2cpp_class_get_type", gA.class_get_type);
+    load(h, "il2cpp_type_get_object", gA.type_get_object);
     return ok;
 }
 
@@ -176,8 +181,57 @@ void *findField(void *k, const char *name) {
     return nullptr;
 }
 
+// Diagnostic, on request: Download/ShaderFx/world_dump_query.txt holds keywords (one per line); every
+// game class whose name, or one of whose field / method names, contains a keyword is described in
+// world_query_dump.txt. Read only. Used to map the game's classes for new features.
+void writeQueryDump() {
+    std::string q;
+    if (!readFile(path("world_dump_query.txt"), q)) return;
+    std::vector<std::string> keys;
+    size_t pos = 0;
+    while (pos < q.size()) {
+        size_t e = q.find('\n', pos);
+        std::string k = q.substr(pos, e == std::string::npos ? std::string::npos : e - pos);
+        while (!k.empty() && (k.back() == '\r' || k.back() == ' ')) k.pop_back();
+        for (char &ch : k) ch = (char) tolower((unsigned char) ch);
+        if (!k.empty()) keys.push_back(k);
+        if (e == std::string::npos) break;
+        pos = e + 1;
+    }
+    auto hit = [&](const std::string &s) {
+        std::string l = s;
+        for (char &ch : l) ch = (char) tolower((unsigned char) ch);
+        for (const std::string &k : keys)
+            if (l.find(k) != std::string::npos) return true;
+        return false;
+    };
+    std::string out = "# ShaderFx class query\n\n";
+    size_t n = gA.image_get_class_count(gGame);
+    for (size_t i = 0; i < n; i++) {
+        void *k = gA.image_get_class(gGame, i);
+        if (!k) continue;
+        bool want = hit(gA.class_get_name(k));
+        void *it = nullptr;
+        while (!want && (it || true)) {
+            void *f = gA.class_get_fields(k, &it);
+            if (!f) break;
+            want = hit(gA.field_get_name(f));
+        }
+        it = nullptr;
+        while (!want) {
+            const void *m = gA.class_get_methods(k, &it);
+            if (!m) break;
+            want = hit(gA.method_get_name(m));
+        }
+        if (want) describe(k, out);
+    }
+    writeFile(path("world_query_dump.txt"), out);
+    LOGI("world: class query written to Download/ShaderFx/world_query_dump.txt (%zu bytes)", out.size());
+}
+
 // Diagnostic map of the classes involved + every static field anywhere that holds one of them.
 void writeDump() {
+    writeQueryDump();
     if (!config().debugFiles || mtimeOf(path("world_dump.txt")) >= 0) return;
     static const char *kClasses[] = {"GameQuality", "GameSettings", "CGame", "CController", "CRendererQuadTreeNode",
                                      "CQuadTreeNode", "CQuadTreeObject", "CompanionDrawDistanceComponent",
@@ -377,6 +431,31 @@ void applyTerrain() {
 // The scenery range is recomputed by the game; keep it at world_terrain_distance every frame and
 // count how often that was needed (world_status.txt: scenery_resets_per_10s).
 std::atomic<int> gSceneryResets{0};
+// Camera zoom-out: CGame.m_currentZoom is capped at the compiled-in CGame.DEFAULT_MAX_ZOOM. When you are
+// zoomed all the way out (at the cap), push it to cap x world_zoom_out; zooming in works as normal.
+void holdZoom() {
+    static size_t zoomOff = (size_t) -1;
+    static float maxZoom = 0;
+    if (zoomOff == (size_t) -1) {
+        zoomOff = instOff(gKG, "m_currentZoom");
+        if (void *f = gKG ? findField(gKG, "DEFAULT_MAX_ZOOM") : nullptr) gA.field_static_get_value(f, &maxZoom);
+        LOGI("world: camera zoom field %zx, game max %.2f", zoomOff, maxZoom);
+    }
+    float mult = config().worldZoomOut.load();
+    void *g = staticObj(fGInst);
+    if (!g || !zoomOff || !(maxZoom > 0) || mult <= 1.001f) return;
+    float &cur = at<float>(g, zoomOff), want = maxZoom * mult;
+    static float prev = 0;
+    static int logs = 0;
+    // only when you arrive at the game's limit zooming OUT (coming from below it). Zooming in from our
+    // farther zoom lands on the limit from above: leave it there, so the next step goes in as normal.
+    if (cur >= maxZoom - 0.01f && cur < want - 0.01f && prev < maxZoom - 0.01f) {
+        if (logs++ < 4) LOGI("world: camera zoom %.2f at the game's max -> %.2f", cur, want);
+        cur = want;
+    }
+    prev = cur;
+}
+
 void holdScenery() {
     if (!gAtmoLooked || !oAtmoDraw || !config().worldTweaks) return;
     float want = config().worldTerrainDistance.load();
@@ -632,6 +711,1151 @@ void applyOnMainThread() {
     }
 }
 
+
+// ==== Addons: nameplates + damage meter (drawn by ShaderFxAddons.java) =========================
+//
+// Read only, from the game's own lists, on its main thread (CController.Update):
+//   CGame.m_basicMobs  (CBasicNPC: m_position, m_currentHealth / m_hitpoints, m_level, m_opinion, ...)
+//   CGame.m_basicPCs   (CBasicPC: m_position, m_currentPercentHealth; name / level in CSocialPlayerCharacter)
+//   CGame.m_gameCamera (its view + projection matrices place each plate on the screen)
+// Damage: every CDamageReport the client applies goes through CCharacter.TakeDamage (and the
+// CPlayableCharacter override); a hook copies caster / target / amount and calls the original.
+// The Java overlay polls addonsSnapshot() each frame.
+
+struct AddonApi {
+    bool looked = false, ok = false;
+    size_t gMobs = 0, gPcs = 0, gPlayer = 0, gCamera = 0, gMobTpl = 0, gTarget = 0, gParty = 0, gLastPos = 0;
+    size_t nPos = 0, nMaxHp = 0, nCurHp = 0, nLevel = 0, nOpinion = 0, nTpl = 0, nId = 0, nCombat = 0, nScale = 0;
+    size_t pPos = 0, pPct = 0, pName = 0, pLevel = 0, pId = 0, pCombat = 0, pScale = 0, pFull = 0;
+    size_t sId = 0;                    // CSocialPlayerCharacter.m_serverID (party members)
+    size_t pClass = 0, dClass = 0;     // class: CSocialPlayerCharacter.m_classType / CCharacterData.m_classType
+    size_t cCombat = 0;                // CCharacter.m_inCombat (you, for dimming the plates you're not on)
+    // party frames: CSocialPlayerCharacter (party member) -> m_basicPCLink (CBasicPC in the world);
+    // your own health / energy: CCharacterData.m_characterDetails -> CCharacterDetails
+    size_t sLink = 0, sName = 0, sLevel = 0, pEffects = 0, dDetails = 0, dServerId = 0;
+    size_t hHealth = 0, hMaxHealth = 0, hEnergy = 0, hMaxEnergy = 0;
+    // selecting a party member from its frame: the game's own party widget does the selecting
+    size_t sZone = 0, dZone = 0, pmServerId = 0;
+    int selectDist = 0;                      // CommonValues.HW_PLAYER_MAX_SELECT_DISTANCE
+    void *pmType = nullptr;                  // typeof(Assets.Main.HUD.CUI_PartyMember)
+    const void *pmSelected = nullptr, *findAll = nullptr;  // CUI_PartyMember.PlayerSelected, Object.FindObjectsOfType
+    size_t cData = 0, dName = 0;       // CCharacter.m_characterData -> CCharacterData.m_characterName
+    size_t cTarget = 0, dHeight = 0;   // CCharacter.m_characterTarget, CCharacterData.m_baseHeight
+    // the game's own name label: CCharacter.m_modelBase (CMD5_Model) -> m_floatyLabelTransform
+    size_t cModel = 0, mLabelTr = 0, mLabelOn = 0;
+    const void *trPos = nullptr;       // UnityEngine.Transform.get_position
+    const void *labelActive = nullptr; // CMD5_Model.set_FloatyLabelActive(bool): the game's own show / hide
+    size_t npcBasic = 0;               // CNonPlayerCharacter.m_basicNPC
+    size_t rTarget = 0, rTargetMob = 0, rDamage = 0, rCaster = 0, rCasterMob = 0, rDamageId = 0, rCrit = 0;
+    const void *mobName = nullptr, *charForId = nullptr, *viewM = nullptr, *projM = nullptr, *uiOpen = nullptr, *getPos = nullptr;
+    size_t nConv = 0, nAggro = 0, nIcons = 0, nMobData = 0, nLocked = 0;
+    // status effects: CBasicNPC.m_statusEffects / CCharacter.m_currentStatusEffects (List<CCharacterStatusEffect>)
+    size_t nEffects = 0, cEffects = 0, seLevel = 0, seExpiry = 0, seTpl = 0;
+    size_t tplName = 0, tplIcon = 0, tplType = 0, lvlAmount = 0, lvlDuration = 0;
+    const void *serverTime = nullptr;  // CCharacter.get_ServerTime() (reads 0 - not usable)
+    // the game's network clock, which effect expiry stamps use:
+    // your character -> CCharacter.m_Controller -> CController.m_networkManager -> getServerTime()
+    size_t cController = 0, ctrlNet = 0;
+    const void *netTime = nullptr;
+    // ...but the stamps turn out to be seconds since the game started: Unity's own clocks
+    const void *unityRealtime = nullptr, *unityTime = nullptr;  // Time.realtimeSinceStartup / Time.time
+    void *guiInst = nullptr;
+} gAd;
+
+bool alive(void *o) { return o && at<void *>(o, 0x10) != nullptr; }  // UnityEngine.Object.m_CachedPtr
+
+std::map<int, std::string> gEffectTypes;  // Balance.Model.Templates.Status.EffectType value -> name
+std::map<uint64_t, std::pair<double, double>> gEffectSeen;  // effect key -> (first seen, last seen) wall time
+double gNetClock = -1;  // the game's network clock this frame (NetworkManager.getServerTime), -1 = unknown
+// Candidate clocks for effect expiry stamps, read once per frame: Unity's realtimeSinceStartup,
+// Unity's Time.time, the network clock. The one that gives believable answers wins (gClockPick).
+double gClocks[3] = {-1, -1, -1};
+int gClockPick = -1;
+
+// Seconds left on an effect: its expiry stamp against the game's network clock (right for effects
+// that were already running when we first saw them, e.g. another player's elixir). If that doesn't
+// give a believable answer, count down from its duration since we first saw it.
+double effectLeft(uint64_t key, double expiry, double duration) {
+    double wall = nowSec();
+    auto seen = gEffectSeen.find(key);
+    if (seen == gEffectSeen.end()) seen = gEffectSeen.emplace(key, std::make_pair(wall, wall)).first;
+    seen->second.second = wall;
+    static int logs = 0;
+    if (logs < 12 && seen->second.first == wall) {
+        logs++;
+        LOGI("addons: effect expiry %.2f duration %.1f | realtime %.2f time %.2f network %.2f | using %d", expiry,
+             duration, gClocks[0], gClocks[1], gClocks[2], gClockPick);
+    }
+    if (expiry > 0) {
+        auto believable = [&](int c) {
+            double left = expiry - gClocks[c];
+            return gClocks[c] > 0 && left >= -1.0 && left <= duration + 5.0;
+        };
+        if (gClockPick < 0 || !believable(gClockPick)) {  // (re)pick the clock that fits
+            for (int c = 0; c < 3; c++) if (believable(c)) { gClockPick = c; break; }
+        }
+        if (gClockPick >= 0 && believable(gClockPick)) return expiry - gClocks[gClockPick];
+    }
+    return duration - (wall - seen->second.first);
+}
+std::string gEffectDebug;                                  // debug_files: raw effect timing (addons_status.txt)
+
+// Balance.Model.ClassType value -> its name ("Warrior", "Mage", ...), read from the enum itself.
+std::map<int, std::string> gClassNames;
+void loadClassNames() {
+    size_t n = gA.image_get_class_count(gGame);
+    for (size_t i = 0; i < n; i++) {
+        void *k = gA.image_get_class(gGame, i);
+        if (!k || strcmp(gA.class_get_name(k), "ClassType") != 0 || strcmp(gA.class_get_namespace(k), "Balance.Model") != 0)
+            continue;
+        void *it = nullptr;
+        while (void *f = gA.class_get_fields(k, &it)) {
+            if (!(gA.field_get_flags(f) & kFieldLiteral)) continue;
+            int32_t v = -1;
+            gA.field_static_get_value(f, &v);
+            gClassNames[v] = gA.field_get_name(f);
+        }
+        break;
+    }
+    std::string all;
+    for (auto &kv : gClassNames) all += std::to_string(kv.first) + "=" + kv.second + " ";
+    LOGI("addons: classes %s", all.c_str());
+}
+std::string classTypeName(int cls) {
+    auto it = gClassNames.find(cls);
+    return it == gClassNames.end() ? std::string() : it->second;
+}
+
+std::string monoString(void *s) {  // System.String -> UTF-8, '|' and newlines removed
+    if (!s) return "";
+    int32_t len = at<int32_t>(s, 0x10);
+    if (len <= 0 || len > 200) return "";
+    const uint16_t *c = &at<uint16_t>(s, 0x14);
+    std::string out;
+    for (int i = 0; i < len; i++) {
+        uint32_t u = c[i];
+        if (u == '|' || u == '\n' || u == '\r') u = ' ';
+        if (u >= 0xD800 && u <= 0xDFFF) continue;  // no surrogate pairs (JNI modified UTF-8)
+        if (u < 0x80) out += (char) u;
+        else if (u < 0x800) { out += (char) (0xC0 | (u >> 6)); out += (char) (0x80 | (u & 0x3F)); }
+        else { out += (char) (0xE0 | (u >> 12)); out += (char) (0x80 | ((u >> 6) & 0x3F)); out += (char) (0x80 | (u & 0x3F)); }
+    }
+    return out;
+}
+
+void lookAddons() {
+    if (gAd.looked) return;
+    gAd.looked = true;
+    void *kNpc = findClass("CBasicNPC"), *kPc = findClass("CBasicPC"), *kSoc = findClass("CSocialPlayerCharacter");
+    void *kChar = findClass("CCharacter"), *kData = findClass("CCharacterData"), *kRep = findClass("CDamageReport");
+    void *kNon = findClass("CNonPlayerCharacter"), *kTpl = findClass("CMobTemplateManager"), *kGui = findClass("GUIManager");
+    gAd.gMobs = instOff(gKG, "m_basicMobs");
+    gAd.gPcs = instOff(gKG, "m_basicPCs");
+    gAd.gPlayer = instOff(gKG, "m_thePlayer");
+    gAd.gCamera = instOff(gKG, "m_gameCamera");
+    gAd.gMobTpl = instOff(gKG, "m_mobTemplateManager");
+    gAd.gTarget = instOff(gKG, "_currentTarget");
+    gAd.gParty = instOff(gKG, "m_partyMembers");
+    gAd.gLastPos = instOff(gKG, "m_lastPlayerPos");
+    gAd.nPos = instOff(kNpc, "m_position");
+    gAd.nMaxHp = instOff(kNpc, "m_hitpoints");
+    gAd.nCurHp = instOff(kNpc, "m_currentHealth");
+    gAd.nLevel = instOff(kNpc, "m_level");
+    gAd.nOpinion = instOff(kNpc, "m_opinion");
+    gAd.nTpl = instOff(kNpc, "m_templateNumber");
+    gAd.nId = instOff(kNpc, "m_serverID");
+    gAd.nCombat = instOff(kNpc, "m_inCombat");
+    gAd.nScale = instOff(kNpc, "m_scale");
+    gAd.pPos = instOff(kPc, "m_position");
+    gAd.pPct = instOff(kPc, "m_currentPercentHealth");
+    gAd.pName = instOff(kPc, "m_name");
+    gAd.pLevel = instOff(kPc, "m_level");
+    gAd.pId = instOff(kPc, "m_serverID");
+    gAd.pCombat = instOff(kPc, "m_inCombat");
+    gAd.pScale = instOff(kPc, "m_scale");
+    gAd.pFull = instOff(kPc, "m_FullCharacter");
+    gAd.sId = instOff(kSoc, "m_serverID");
+    gAd.pClass = instOff(kSoc, "m_classType");
+    gAd.dClass = instOff(kData, "m_classType");
+    gAd.cCombat = instOff(kChar, "m_inCombat");
+    gAd.sLink = instOff(kSoc, "m_basicPCLink");
+    gAd.sName = instOff(kSoc, "m_name");
+    gAd.sLevel = instOff(kSoc, "m_level");
+    gAd.pEffects = instOff(kPc, "m_statusEffects");
+    gAd.dDetails = instOff(kData, "m_characterDetails");
+    gAd.dServerId = instOff(kData, "m_ServerCharacter_id");
+    if (void *kDet = findClass("CCharacterDetails")) {
+        gAd.hHealth = instOff(kDet, "m_health");
+        gAd.hMaxHealth = instOff(kDet, "m_maxHealth");
+        gAd.hEnergy = instOff(kDet, "m_energy");
+        gAd.hMaxEnergy = instOff(kDet, "m_maxEnergy");
+    }
+    gAd.sZone = instOff(kSoc, "m_zoneID");
+    gAd.dZone = instOff(kData, "m_zone_id");
+    if (void *kCv = findClass("CommonValues")) {
+        if (void *f = findField(kCv, "HW_PLAYER_MAX_SELECT_DISTANCE")) {
+            int32_t v = 0;
+            gA.field_static_get_value(f, &v);
+            gAd.selectDist = v;
+        }
+    }
+    if (void *kPm = findClass("CUI_PartyMember")) {
+        gAd.pmServerId = instOff(kPm, "m_serverID");
+        gAd.pmSelected = findMethod(kPm, "PlayerSelected", 0);
+        if (gA.class_get_type && gA.type_get_object) gAd.pmType = gA.type_get_object(gA.class_get_type(kPm));
+    }
+    if (void *kObj = findClassIn("UnityEngine.CoreModule.dll", "UnityEngine", "Object")) {
+        void *it = nullptr;  // FindObjectsOfType(System.Type) - the one-argument overload taking a Type
+        while (const void *m = gA.class_get_methods(kObj, &it)) {
+            if (strcmp(gA.method_get_name(m), "FindObjectsOfType") == 0 && gA.method_get_param_count(m) == 1 &&
+                typeName(gA.method_get_param(m, 0)) == "System.Type") { gAd.findAll = m; break; }
+        }
+    }
+    LOGI("addons: party select distance %d zone %zx/%zx widget %d selected %d find %d", gAd.selectDist, gAd.sZone,
+         gAd.dZone, !!gAd.pmType, !!gAd.pmSelected, !!gAd.findAll);
+    LOGI("addons: party link %zx name %zx pc effects %zx details %zx health %zx/%zx energy %zx/%zx", gAd.sLink,
+         gAd.sName, gAd.pEffects, gAd.dDetails, gAd.hHealth, gAd.hMaxHealth, gAd.hEnergy, gAd.hMaxEnergy);
+    gAd.cData = instOff(kChar, "m_characterData");
+    gAd.dName = instOff(kData, "m_characterName");
+    gAd.cTarget = instOff(kChar, "m_characterTarget");
+    gAd.cModel = instOff(kChar, "m_modelBase");
+    if (void *kModel = findClass("CMD5_Model")) {
+        gAd.mLabelTr = instOff(kModel, "m_floatyLabelTransform");
+        gAd.mLabelOn = instOff(kModel, "m_floatyLabelActive");
+        gAd.labelActive = findMethod(kModel, "set_FloatyLabelActive", 1);
+    }
+    if (void *kTr = findClassIn("UnityEngine.CoreModule.dll", "UnityEngine", "Transform"))
+        gAd.trPos = findMethod(kTr, "get_position", 0);
+    LOGI("addons: name label model %zx label %zx/%zx transform position %d", gAd.cModel, gAd.mLabelTr, gAd.mLabelOn,
+         !!gAd.trPos);
+    gAd.dHeight = instOff(kData, "m_baseHeight");
+    gAd.npcBasic = instOff(kNon, "m_basicNPC");
+    gAd.getPos = kChar ? findMethod(kChar, "GetPos", 0) : nullptr;
+    gAd.nConv = instOff(kNpc, "m_conversation_id");
+    gAd.nAggro = instOff(kNpc, "m_aggroRange");
+    gAd.nIcons = instOff(kNpc, "spawnIconsInfo");
+    gAd.nMobData = instOff(kNpc, "m_mobData");
+    gAd.nLocked = instOff(kNpc, "m_lockedStatus");
+    gAd.nEffects = instOff(kNpc, "m_statusEffects");
+    gAd.cEffects = instOff(kChar, "m_currentStatusEffects");
+    gAd.serverTime = kChar ? findMethod(kChar, "get_ServerTime", 0) : nullptr;
+    gAd.cController = instOff(kChar, "m_Controller");
+    gAd.ctrlNet = instOff(findClass("CController"), "m_networkManager");
+    if (void *kNet = findClass("NetworkManager")) gAd.netTime = findMethod(kNet, "getServerTime", 0);
+    if (void *kTime = findClassIn("UnityEngine.CoreModule.dll", "UnityEngine", "Time")) {
+        gAd.unityRealtime = findMethod(kTime, "get_realtimeSinceStartup", 0);
+        gAd.unityTime = findMethod(kTime, "get_time", 0);
+    }
+    LOGI("addons: network clock controller %zx network %zx getServerTime %d", gAd.cController, gAd.ctrlNet, !!gAd.netTime);
+    if (void *kSe = findClass("CCharacterStatusEffect")) {
+        gAd.seLevel = instOff(kSe, "m_effectLevel");
+        gAd.seExpiry = instOff(kSe, "m_expiryTime");
+        gAd.seTpl = instOff(kSe, "m_statusEffectTemplate");
+    }
+    gAd.tplName = gAd.tplIcon = gAd.tplType = gAd.lvlAmount = gAd.lvlDuration = 0;
+    {
+        size_t n = gA.image_get_class_count(gGame);
+        for (size_t i = 0; i < n; i++) {
+            void *k = gA.image_get_class(gGame, i);
+            if (!k) continue;
+            const char *nm = gA.class_get_name(k), *ns = gA.class_get_namespace(k);
+            if (strcmp(nm, "StatusEffectTemplate") == 0 && strcmp(ns, "Balance.Model.Templates.Status.Client") == 0) {
+                gAd.tplName = instOff(k, "Name");
+                gAd.tplIcon = instOff(k, "IconId");
+                gAd.tplType = instOff(k, "EffectType");
+            } else if (strcmp(nm, "StatusEffectLevel") == 0 && strcmp(ns, "Balance.Model.Templates.Status") == 0) {
+                gAd.lvlAmount = instOff(k, "Amount");
+                gAd.lvlDuration = instOff(k, "Duration");
+            } else if (strcmp(nm, "EffectType") == 0 && strcmp(ns, "Balance.Model.Templates.Status") == 0) {
+                void *it = nullptr;  // effect type value -> name ("Dot", "Stun", ...)
+                while (void *f = gA.class_get_fields(k, &it)) {
+                    if (!(gA.field_get_flags(f) & kFieldLiteral)) continue;
+                    int32_t v = -1;
+                    gA.field_static_get_value(f, &v);
+                    gEffectTypes[v] = gA.field_get_name(f);
+                }
+            }
+        }
+    }
+    LOGI("addons: status effects npc %zx char %zx effect %zx/%zx/%zx template name %zx icon %zx type %zx level %zx/%zx "
+         "server time %d, %zu effect types", gAd.nEffects, gAd.cEffects, gAd.seLevel, gAd.seExpiry, gAd.seTpl, gAd.tplName,
+         gAd.tplIcon, gAd.tplType, gAd.lvlAmount, gAd.lvlDuration, !!gAd.serverTime, gEffectTypes.size());
+    gAd.rTarget = instOff(kRep, "m_targetID");
+    gAd.rTargetMob = instOff(kRep, "m_targetIsMob");
+    gAd.rDamage = instOff(kRep, "m_damage");
+    gAd.rCaster = instOff(kRep, "m_casterID");
+    gAd.rCasterMob = instOff(kRep, "m_casterIsMob");
+    gAd.rDamageId = instOff(kRep, "m_damageID");
+    gAd.rCrit = instOff(kRep, "m_critical");
+    gAd.mobName = kTpl ? findMethod(kTpl, "GetMobName", 1) : nullptr;
+    gAd.charForId = gKG ? findMethod(gKG, "GetCharacterForID", 2) : nullptr;
+    gAd.uiOpen = kGui ? findMethod(kGui, "uiScreenOpen", 0) : nullptr;
+    gAd.guiInst = staticField(kGui, "instance");
+    if (void *kCam = findClassIn("UnityEngine.CoreModule.dll", "UnityEngine", "Camera")) {
+        gAd.viewM = findMethod(kCam, "get_worldToCameraMatrix", 0);
+        gAd.projM = findMethod(kCam, "get_projectionMatrix", 0);
+    }
+    loadClassNames();
+    gAd.ok = gKG && gAd.gMobs && gAd.gPcs && gAd.gCamera && gAd.nPos && gAd.pPos && gAd.viewM && gAd.projM;
+    LOGI("addons: setup %s (mobs %zx pcs %zx camera %zx npc pos %zx hp %zx/%zx pc pos %zx pct %zx name %zx | "
+         "damage report %zx/%zx/%zx | mob names %d char-for-id %d ui-open %d)", gAd.ok ? "ok" : "INCOMPLETE",
+         gAd.gMobs, gAd.gPcs, gAd.gCamera, gAd.nPos, gAd.nCurHp, gAd.nMaxHp, gAd.pPos, gAd.pPct, gAd.pName,
+         gAd.rCaster, gAd.rTarget, gAd.rDamage, !!gAd.mobName, !!gAd.charForId, !!gAd.uiOpen);
+}
+
+void *invoke(const void *m, void *obj, void **args = nullptr) {
+    if (!m) return nullptr;
+    void *exc = nullptr;
+    void *r = gA.runtime_invoke(m, obj, args, &exc);
+    return exc ? nullptr : r;
+}
+
+std::map<int, std::string> gMobNames;  // template -> name (main thread only)
+std::string mobNameFor(void *game, int tpl) {
+    auto it = gMobNames.find(tpl);
+    if (it != gMobNames.end()) return it->second;
+    std::string n;
+    void *mgr = gAd.gMobTpl ? at<void *>(game, gAd.gMobTpl) : nullptr;
+    if (mgr && gAd.mobName) {
+        int32_t t = tpl;
+        void *args[1] = {&t};
+        n = monoString(invoke(gAd.mobName, mgr, args));
+    }
+    gMobNames[tpl] = n;
+    return n;
+}
+
+// ---- damage meter -----------------------------------------------------------------------------
+struct Hit { double t; int caster; int target; int damage; bool casterMob, targetMob, crit; };
+struct Who { std::string name; bool me = false; int tries = 0; int cls = -1; };
+std::mutex gMeterLock;
+std::vector<Hit> gHits;                 // since the last reset (capped)
+std::map<int, Who> gWho;                // player server id -> name
+uint64_t gRecent[64] = {0};
+int gRecentPos = 0;
+double gMeterStart = 0;
+
+void (*orig_TakeDamage)(void *, void *, bool, const void *) = nullptr;
+
+void recordDamage(void *rep) {
+    if (!rep || !config().addonMeter || !gAd.rDamage) return;
+    Hit h;
+    h.t = nowSec();
+    h.caster = at<int32_t>(rep, gAd.rCaster);
+    h.target = at<int32_t>(rep, gAd.rTarget);
+    h.damage = at<int32_t>(rep, gAd.rDamage);
+    h.casterMob = at<bool>(rep, gAd.rCasterMob);
+    h.targetMob = at<bool>(rep, gAd.rTargetMob);
+    h.crit = gAd.rCrit ? at<bool>(rep, gAd.rCrit) : false;
+    if (h.damage == 0 || h.casterMob) return;  // the meter counts what players do (heals come in negative)
+    // the override may hand the same report to the base method: count each report once
+    uint64_t key = ((uint64_t) (uint32_t) (gAd.rDamageId ? at<int32_t>(rep, gAd.rDamageId) : 0) << 32) ^
+                   ((uint64_t) (uint32_t) h.target << 16) ^ (uint32_t) h.damage ^ ((uint64_t) (uintptr_t) rep << 1);
+    for (uint64_t k : gRecent) if (k == key) return;
+    gRecent[gRecentPos++ % 64] = key;
+    // only copy here: no calls back into the game from inside its damage handling.
+    // Names are looked up afterwards, from the normal frame tick (resolveNames).
+    std::lock_guard<std::mutex> l(gMeterLock);
+    if (gHits.empty()) gMeterStart = h.t;
+    if (gHits.size() >= 200000) gHits.erase(gHits.begin(), gHits.begin() + 50000);
+    gHits.push_back(h);
+    gWho[h.caster];  // known caster; name filled in later
+}
+
+// Names (and "is it me") for casters seen by the damage hook: main thread, outside the hook.
+void resolveNames(void *g) {
+    if (!g || !gAd.charForId) return;
+    std::vector<int> todo;
+    {
+        std::lock_guard<std::mutex> l(gMeterLock);
+        for (auto &kv : gWho)
+            if (kv.second.name.empty() && kv.second.tries < 3) todo.push_back(kv.first);
+    }
+    for (size_t i = 0; i < todo.size() && i < 4; i++) {  // a few per frame
+        int32_t id = todo[i];
+        bool mob = false;
+        void *args[2] = {&id, &mob};
+        void *ch = invoke(gAd.charForId, g, args);
+        std::string name;
+        bool me = false;
+        int cls = -1;
+        if (ch) {
+            me = gAd.gPlayer && ch == at<void *>(g, gAd.gPlayer);
+            void *data = gAd.cData ? at<void *>(ch, gAd.cData) : nullptr;
+            if (data && gAd.dName) name = monoString(at<void *>(data, gAd.dName));
+            if (data && gAd.dClass) cls = at<int32_t>(data, gAd.dClass);
+        }
+        std::lock_guard<std::mutex> l(gMeterLock);
+        Who &w = gWho[id];
+        w.tries++;
+        if (!name.empty()) w.name = name;
+        if (me) w.me = true;
+        if (cls >= 0) w.cls = cls;
+    }
+}
+
+void my_TakeDamage(void *self, void *rep, bool b, const void *m) {
+    recordDamage(rep);
+    orig_TakeDamage(self, rep, b, m);
+}
+
+void hookDamage() {
+    lookAddons();
+    // Only the base method: the CPlayableCharacter override is tiny (it hands on to the base) and an
+    // inline hook on a function that short can overwrite the next one. Damage to mobs goes through
+    // the base method anyway.
+    struct { const char *cls; void *fn; void **orig; } hooks[] = {
+        {"CCharacter", (void *) my_TakeDamage, (void **) &orig_TakeDamage},
+    };
+    void *done = nullptr;
+    for (auto &h : hooks) {
+        void *k = findClass(h.cls);
+        const void *mt = nullptr;
+        void *it = nullptr;  // this class's own TakeDamage, not an inherited one
+        while (k && (mt = gA.class_get_methods(k, &it)))
+            if (strcmp(gA.method_get_name(mt), "TakeDamage") == 0 && gA.method_get_param_count(mt) == 2) break;
+        void *code = mt ? *reinterpret_cast<void *const *>(mt) : nullptr;
+        if (!code || code == done) continue;
+        bool ok = hookFunction(code, h.fn, h.orig, h.cls);
+        LOGI("addons: damage hook %s.TakeDamage %s", h.cls, ok ? "ok" : "FAILED");
+        if (ok) done = code;
+    }
+}
+
+// ---- snapshot ---------------------------------------------------------------------------------
+std::mutex gSnapLock;
+std::string gPlates, gMeter;
+double gPlatesAt = 0;
+
+struct Mat { float m[16]; };  // Unity Matrix4x4: column-major (m00 m10 m20 m30 m01 ...)
+bool matrixOf(const void *getter, void *cam, Mat &out) {
+    void *boxed = invoke(getter, cam);
+    if (!boxed) return false;
+    memcpy(out.m, gA.object_unbox(boxed), sizeof(out.m));
+    return true;
+}
+void mul(const Mat &a, const float v[4], float o[4]) {
+    for (int r = 0; r < 4; r++) o[r] = a.m[r] * v[0] + a.m[4 + r] * v[1] + a.m[8 + r] * v[2] + a.m[12 + r] * v[3];
+}
+
+// ---- the game's own name labels ---------------------------------------------------------------
+// Where a plate replaces a name, the game's label is hidden with its own setter
+// (CMD5_Model.set_FloatyLabelActive). Models are only ever touched while they're in the game's
+// current lists, so a model the game has thrown away is never called.
+std::set<void *> gHiddenLabels;
+// a player's effects as overlay lines (tag 'A' = on a nameplate, 'B' = on a party frame), through
+// that addon's effect filter. Defined with the party frames.
+void appendPlayerEffects(void *list, void *owner, std::string &out, char tag);
+
+// ---- effect filters (Addons settings: which effects show) ---------------------------------------
+// Download/ShaderFx/addon_effects_plates.txt / addon_effects_party.txt: "effect name <tab> 1|0", the
+// player's own choices from the effect list. Anything not listed: shown unless it's permanent
+// (duration <= 0: armour sets, mounts, pets, passive auras) or lasts more than 30 minutes.
+struct EffectFilter {
+    const char *file;
+    long mtime = -2;
+    std::map<std::string, bool> choice;
+};
+EffectFilter gFilterPlates{"addon_effects_plates.txt"}, gFilterParty{"addon_effects_party.txt"};
+
+void refreshFilter(EffectFilter &f) {
+    long m = mtimeOf(path(f.file));
+    if (m == f.mtime) return;
+    f.mtime = m;
+    f.choice.clear();
+    std::string s;
+    if (!readFile(path(f.file), s)) return;
+    size_t pos = 0;
+    while (pos < s.size()) {
+        size_t e = s.find('\n', pos);
+        std::string line = s.substr(pos, e == std::string::npos ? std::string::npos : e - pos);
+        pos = e == std::string::npos ? s.size() : e + 1;
+        size_t tab = line.rfind('\t');
+        if (tab == std::string::npos || tab + 1 >= line.size()) continue;
+        f.choice[line.substr(0, tab)] = line[tab + 1] == '1';
+    }
+}
+
+// "Only my spells": the effects your own skills apply. icons/status/skills.txt (skill id <tab>
+// effect name, from the game's skill list) + your character's skills (CCharacter.m_Skills).
+std::set<std::string> gMyEffects;
+bool gMyEffectsKnown = false;
+
+// on: 0 an enemy nameplate, 1 a player nameplate, 2 a party / raid frame
+bool effectShown(const EffectFilter &f, const std::string &name, double duration, int on) {
+    bool mineOnly = on == 2 ? config().addonPartyMine.load()
+                  : on == 1 ? config().addonPlatesMine.load() : config().addonPlatesMineEnemies.load();
+    if (mineOnly && gMyEffectsKnown && !gMyEffects.count(name)) return false;
+    auto it = f.choice.find(name);
+    if (it != f.choice.end()) return it->second;
+    return duration > 0 && duration <= 1800;
+}
+
+void setGameLabel(void *model, bool on) {
+    if (!model || !gAd.labelActive) return;
+    void *args[1] = {&on};
+    invoke(gAd.labelActive, model, args);
+}
+
+// Show again every hidden label not in `keep`, if its model is still in the game's lists.
+void restoreGameLabels(void *g, const std::set<void *> &keep) {
+    if (gHiddenLabels.empty()) return;
+    std::set<void *> current;  // models the game currently has
+    auto collect = [&](size_t listOff, size_t charOff) {
+        void *list = (g && listOff) ? at<void *>(g, listOff) : nullptr;
+        for (int i = 0, n = listCount(list); i < n && i < 2000; i++) {
+            void *e = listItem(list, i);
+            void *ch = (e && charOff) ? at<void *>(e, charOff) : nullptr;
+            void *model = (ch && gAd.cModel) ? at<void *>(ch, gAd.cModel) : nullptr;
+            if (model) current.insert(model);
+        }
+    };
+    collect(gAd.gMobs, gAd.nMobData);
+    collect(gAd.gPcs, gAd.pFull);
+    for (auto it = gHiddenLabels.begin(); it != gHiddenLabels.end();) {
+        if (keep.count(*it)) { ++it; continue; }
+        if (current.count(*it) && alive(at<void *>(*it, gAd.mLabelTr))) setGameLabel(*it, true);
+        it = gHiddenLabels.erase(it);
+    }
+}
+
+void buildPlates(void *g) {
+    lookAddons();
+    std::string out;
+    auto finish = [&]() {
+        std::lock_guard<std::mutex> l(gSnapLock);
+        gPlates.swap(out);
+        gPlatesAt = nowSec();
+    };
+    if (!gAd.ok || !g) return finish();
+    void *gui = staticObj(gAd.guiInst);
+    void *open = (gui && gAd.uiOpen) ? invoke(gAd.uiOpen, gui) : nullptr;
+    bool uiOpen = open && *reinterpret_cast<bool *>(gA.object_unbox(open));
+    void *cam = at<void *>(g, gAd.gCamera);
+    Mat V, P;
+    if (uiOpen || !cam || !matrixOf(gAd.viewM, cam, V) || !matrixOf(gAd.projM, cam, P)) {
+        out = uiOpen ? "U|1\n" : "";
+        return finish();
+    }
+    float mePos[3] = {0, 0, 0};
+    const float *me = nullptr;
+    if (void *pl = gAd.gPlayer ? at<void *>(g, gAd.gPlayer) : nullptr) {
+        if (void *boxed = invoke(gAd.getPos, pl)) {
+            memcpy(mePos, gA.object_unbox(boxed), sizeof(mePos));
+            me = mePos;
+        }
+    }
+    float maxD = config().addonPlateDistance.load();
+    // your target: your character's own m_characterTarget (CGame._currentTarget as a fallback)
+    void *player = gAd.gPlayer ? at<void *>(g, gAd.gPlayer) : nullptr;
+    void *target = (player && gAd.cTarget) ? at<void *>(player, gAd.cTarget) : nullptr;
+    if (!target && gAd.gTarget) target = at<void *>(g, gAd.gTarget);
+    void *targetBasic = (target && gAd.npcBasic) ? at<void *>(target, gAd.npcBasic) : nullptr;
+    // where the game draws this character's own name: its floaty label's world position.
+    // Only characters the game has built (and is drawing) have one.
+    bool hide = config().addonHideGameNames.load();
+    std::set<void *> plated;
+    auto labelPos = [&](void *ch, float out[3]) {
+        if (!ch || !gAd.cModel || !gAd.mLabelTr || !gAd.trPos) return false;
+        void *model = at<void *>(ch, gAd.cModel);
+        if (!model) return false;
+        void *tr = at<void *>(model, gAd.mLabelTr);
+        if (!alive(tr)) return false;
+        void *boxed = invoke(gAd.trPos, tr);
+        if (!boxed) return false;
+        memcpy(out, gA.object_unbox(boxed), sizeof(float) * 3);
+        if (hide) {  // our plate replaces the game's name: hide its label (it comes back when we stop)
+            plated.insert(model);
+            if (gAd.mLabelOn && at<bool>(model, gAd.mLabelOn)) setGameLabel(model, false);
+            gHiddenLabels.insert(model);
+        }
+        return true;
+    };
+    std::vector<int> party;
+    if (void *pl = gAd.gParty ? at<void *>(g, gAd.gParty) : nullptr)
+        for (int i = 0, n = listCount(pl); i < n && i < 20; i++)
+            if (void *m = listItem(pl, i)) party.push_back(gAd.sId ? at<int32_t>(m, gAd.sId) : -1);
+    auto project = [&](const float *pos, float up, float &sx, float &sy, float &dist) {
+        float dx = me ? pos[0] - me[0] : 0, dz = me ? pos[2] - me[2] : 0;
+        dist = sqrtf(dx * dx + dz * dz);
+        if (dist > maxD) return false;
+        float w[4] = {pos[0], pos[1] + up, pos[2], 1}, c[4], clip[4];
+        mul(V, w, c);
+        mul(P, c, clip);
+        if (clip[3] <= 0.1f) return false;  // behind the camera
+        float nx = clip[0] / clip[3], ny = clip[1] / clip[3];
+        if (nx < -1.1f || nx > 1.1f || ny < -1.1f || ny > 1.1f) return false;
+        sx = (nx + 1) * 0.5f;
+        sy = 1 - (ny + 1) * 0.5f;
+        return true;
+    };
+    char buf[320];
+    // status effects on an enemy: "A|type|seconds left|duration|amount|icon id|name" lines after its plate.
+    // Expiry times are on the game's server clock (CCharacter.get_ServerTime on your character).
+    double serverNow = -1;
+    if (player && gAd.serverTime) {
+        if (void *boxed = invoke(gAd.serverTime, player)) serverNow = *reinterpret_cast<double *>(gA.object_unbox(boxed));
+    }
+    auto appendEffects = [&](void *e, void *built) {
+        if (!gAd.seTpl) return;
+        void *list = gAd.nEffects ? at<void *>(e, gAd.nEffects) : nullptr;
+        if (listCount(list) == 0 && built && gAd.cEffects) list = at<void *>(built, gAd.cEffects);
+        for (int i = 0, n = listCount(list), shown = 0; i < n && i < 40 && shown < 8; i++) {
+            void *se = listItem(list, i);
+            void *tpl = se ? at<void *>(se, gAd.seTpl) : nullptr;
+            if (!tpl) continue;
+            double expiry = gAd.seExpiry ? at<double>(se, gAd.seExpiry) : 0;
+            void *lvl = gAd.seLevel ? at<void *>(se, gAd.seLevel) : nullptr;
+            double amount = (lvl && gAd.lvlAmount) ? at<double>(lvl, gAd.lvlAmount) : 0;
+            double dur = (lvl && gAd.lvlDuration) ? at<double>(lvl, gAd.lvlDuration) : 0;
+            std::string ename = gAd.tplName ? monoString(at<void *>(tpl, gAd.tplName)) : "";
+            if (!effectShown(gFilterPlates, ename, dur, 0)) continue;  // the player's effect list choices
+            // Time left: counted by us from when this effect (this mob, this effect, this expiry stamp)
+            // first showed up, over its duration. A refresh changes the expiry stamp and restarts it.
+            // Permanent ones (if switched on) have no countdown.
+            double wall = nowSec(), left = 0;
+            if (dur > 0) {
+                uint64_t key = (uint64_t) (uintptr_t) e * 1000003u ^ (uint64_t) (uintptr_t) tpl * 31u ^
+                               (uint64_t) (int64_t) (expiry * 10);
+                left = effectLeft(key, expiry, dur);
+                if (left < -0.5) continue;  // already over
+            }
+            if (config().debugFiles) {
+                char db[200];
+                snprintf(db, sizeof(db), "%.1f expiry %.2f server %.2f dur %.1f left %.1f\n", wall, expiry, serverNow,
+                         dur, left);
+                gEffectDebug += db;
+            }
+            int type = gAd.tplType ? at<int32_t>(tpl, gAd.tplType) : -1;
+            auto tn = gEffectTypes.find(type);
+            char ab[260];
+            snprintf(ab, sizeof(ab), "A|%s|%.1f|%.1f|%.2f|%d|%s\n", tn == gEffectTypes.end() ? "" : tn->second.c_str(),
+                     std::max(0.0, left), dur, amount, gAd.tplIcon ? at<int32_t>(tpl, gAd.tplIcon) : -1, ename.c_str());
+            out += ab;
+            shown++;
+        }
+    };
+    // debug_files=1: every known mob with its raw values, every 5 s (addons_status.txt)
+    static double nextDebug = 0;
+    if (config().debugFiles && nowSec() >= nextDebug) {
+        nextDebug = nowSec() + 5;
+        std::string dbg = "# name | opinion | hp cur/max | level | combat | dist m | screen x,y | conv | aggro | icons | built | locked\n";
+        if (void *list = at<void *>(g, gAd.gMobs)) {
+            for (int i = 0, n = listCount(list); i < n && i < 400; i++) {
+                void *e = listItem(list, i);
+                if (!e) continue;
+                float sx = -1, sy = -1, d = -1;
+                float saveMax = maxD;
+                maxD = 1e9f;
+                if (!project(&at<float>(e, gAd.nPos), 2.3f, sx, sy, d)) { sx = sy = -1; }
+                maxD = saveMax;
+                void *icons = gAd.nIcons ? at<void *>(e, gAd.nIcons) : nullptr;
+                snprintf(buf, sizeof(buf), "%s | %d | %d/%d | %d | %d | %.0f | %.2f,%.2f | %d | %.1f | %d | %d | %d\n",
+                         mobNameFor(g, gAd.nTpl ? at<int32_t>(e, gAd.nTpl) : 0).c_str(), at<int32_t>(e, gAd.nOpinion),
+                         at<int32_t>(e, gAd.nCurHp), at<int32_t>(e, gAd.nMaxHp), at<int32_t>(e, gAd.nLevel),
+                         (int) at<bool>(e, gAd.nCombat), d, sx, sy, gAd.nConv ? at<int32_t>(e, gAd.nConv) : -9,
+                         gAd.nAggro ? at<float>(e, gAd.nAggro) : -9.f, icons ? listCount(icons) : -1,
+                         (int) (gAd.nMobData && at<void *>(e, gAd.nMobData) != nullptr),
+                         gAd.nLocked ? at<int32_t>(e, gAd.nLocked) : -9);
+                dbg += buf;
+            }
+        }
+        if (gEffectDebug.size() > 6000) gEffectDebug.erase(0, gEffectDebug.size() - 6000);
+        writeFile(path("addons_status.txt"), dbg + "\n# effects (wall time, expiry stamp, server clock, duration, left)\n" +
+                                             gEffectDebug);
+        gEffectDebug.clear();
+    }
+    // mobs and NPCs
+    if (void *list = at<void *>(g, gAd.gMobs)) {
+        for (int i = 0, n = listCount(list); i < n && i < 1500; i++) {
+            void *e = listItem(list, i);
+            if (!e) continue;
+            int cur = gAd.nCurHp ? at<int32_t>(e, gAd.nCurHp) : 0, mx = gAd.nMaxHp ? at<int32_t>(e, gAd.nMaxHp) : 0;
+            int opinion = gAd.nOpinion ? at<int32_t>(e, gAd.nOpinion) : 0;
+            // m_opinion is 0 for everything; NPCs you can talk to have a conversation id, mobs have -1
+            int level = gAd.nLevel ? at<int32_t>(e, gAd.nLevel) : 0;
+            // level 0 = pets, chests and other non-combat things: never an enemy bar
+            bool enemy = (gAd.nConv ? at<int32_t>(e, gAd.nConv) < 0 : true) && level > 0;
+            if (!enemy && !config().addonPlatesNpcs) continue;
+            if (mx > 0 && cur <= 0) continue;  // dead
+            if (me) {  // cheap distance check before asking the game for anything
+                const float *p = &at<float>(e, gAd.nPos);
+                float dx = p[0] - me[0], dz = p[2] - me[2];
+                if (dx * dx + dz * dz > maxD * maxD) continue;
+            }
+            float sx, sy, d, lp[3];
+            void *built = gAd.nMobData ? at<void *>(e, gAd.nMobData) : nullptr;
+            if (!labelPos(built, lp)) continue;  // not drawn by the game right now
+            if (!project(lp, 0, sx, sy, d)) continue;
+            float hp = mx > 0 ? std::min(1.0f, std::max(0.0f, (float) cur / mx)) : -1.0f;
+            std::string name = mobNameFor(g, gAd.nTpl ? at<int32_t>(e, gAd.nTpl) : 0);
+            snprintf(buf, sizeof(buf), "P|%c|%.4f|%.4f|%.1f|%.3f|%d|%d|%d||%s\n", enemy ? 'E' : 'N', sx, sy, d, hp,
+                     level, gAd.nCombat ? (int) at<bool>(e, gAd.nCombat) : 0,
+                     (int) (e == targetBasic || (built && built == target)), name.c_str());  // mobs: no class
+            (void) opinion;
+            out += buf;
+            if (enemy) appendEffects(e, built);
+        }
+    }
+    // other players
+    if (config().addonPlatesPlayers) {
+        if (void *list = at<void *>(g, gAd.gPcs)) {
+            for (int i = 0, n = listCount(list); i < n && i < 500; i++) {
+                void *e = listItem(list, i);
+                if (!e) continue;
+                if (me) {
+                    const float *p = &at<float>(e, gAd.pPos);
+                    float dx = p[0] - me[0], dz = p[2] - me[2];
+                    if (dx * dx + dz * dz > maxD * maxD) continue;
+                }
+                float sx, sy, d, lp[3];
+                void *fullCh = gAd.pFull ? at<void *>(e, gAd.pFull) : nullptr;
+                if (!labelPos(fullCh, lp)) continue;
+                if (!project(lp, 0, sx, sy, d)) continue;
+                int id = gAd.pId ? at<int32_t>(e, gAd.pId) : -1;
+                bool inParty = std::find(party.begin(), party.end(), id) != party.end();
+                float hp = gAd.pPct ? std::min(100, std::max(0, at<int32_t>(e, gAd.pPct))) / 100.0f : -1.0f;
+                void *full = gAd.pFull ? at<void *>(e, gAd.pFull) : nullptr;
+                std::string name = gAd.pName ? monoString(at<void *>(e, gAd.pName)) : "";
+                snprintf(buf, sizeof(buf), "P|%c|%.4f|%.4f|%.1f|%.3f|%d|%d|%d|%s|%s\n", inParty ? 'G' : 'F', sx, sy, d, hp,
+                         gAd.pLevel ? at<int32_t>(e, gAd.pLevel) : 0, gAd.pCombat ? (int) at<bool>(e, gAd.pCombat) : 0,
+                         (int) (full && full == target),
+                         classTypeName(gAd.pClass ? at<int32_t>(e, gAd.pClass) : -1).c_str(), name.c_str());
+                out += buf;
+                if (gAd.pEffects) appendPlayerEffects(at<void *>(e, gAd.pEffects), e, out, 'A');  // timed only
+            }
+        }
+    }
+    restoreGameLabels(g, plated);  // names we hid but no longer cover (out of range, dead, ...) come back
+    {   // forget effect timers not seen for a while
+        double wall = nowSec();
+        for (auto it = gEffectSeen.begin(); it != gEffectSeen.end();)
+            it = (wall - it->second.second > 10.0) ? gEffectSeen.erase(it) : std::next(it);
+    }
+    finish();
+}
+
+// ---- party frames (healing) -------------------------------------------------------------------
+// "R|me|class|level|health 0..1|energy 0..1 (-1 unknown)|in range|in combat|name" for you and each
+// party member, each followed by its timed effects "B|type|left|duration|amount|icon id|name".
+// Permanent effects (duration <= 0: armour sets, mounts, pets, passive auras) are left out.
+std::string gParty;
+
+void appendPlayerEffects(void *list, void *owner, std::string &out, char tag) {
+    if (!gAd.seTpl) return;
+    double wall = nowSec();
+    for (int i = 0, n = listCount(list); i < n && i < 60; i++) {
+        void *se = listItem(list, i);
+        void *tpl = se ? at<void *>(se, gAd.seTpl) : nullptr;
+        if (!tpl) continue;
+        void *lvl = gAd.seLevel ? at<void *>(se, gAd.seLevel) : nullptr;
+        double dur = (lvl && gAd.lvlDuration) ? at<double>(lvl, gAd.lvlDuration) : 0;
+        std::string ename = gAd.tplName ? monoString(at<void *>(tpl, gAd.tplName)) : "";
+        if (!effectShown(tag == 'B' ? gFilterParty : gFilterPlates, ename, dur, tag == 'B' ? 2 : 1)) continue;
+        double amount = (lvl && gAd.lvlAmount) ? at<double>(lvl, gAd.lvlAmount) : 0;
+        double expiry = gAd.seExpiry ? at<double>(se, gAd.seExpiry) : 0;
+        double left = 0;  // permanent ones (if switched on) have no countdown
+        if (dur > 0) {
+            uint64_t key = (uint64_t) (uintptr_t) owner * 1000003u ^ (uint64_t) (uintptr_t) tpl * 31u ^
+                           (uint64_t) (int64_t) (expiry * 10);
+            left = effectLeft(key, expiry, dur);
+            if (left < -0.5) continue;
+        }
+        int type = gAd.tplType ? at<int32_t>(tpl, gAd.tplType) : -1;
+        auto tn = gEffectTypes.find(type);
+        char b[260];
+        snprintf(b, sizeof(b), "%c|%s|%.1f|%.1f|%.2f|%d|%s\n", tag, tn == gEffectTypes.end() ? "" : tn->second.c_str(),
+                 std::max(0.0, left), dur, amount, gAd.tplIcon ? at<int32_t>(tpl, gAd.tplIcon) : -1, ename.c_str());
+        out += b;
+    }
+}
+
+void buildParty(void *g) {
+    std::string out;
+    void *pl = (g && gAd.gPlayer) ? at<void *>(g, gAd.gPlayer) : nullptr;
+    void *myData = (pl && gAd.cData) ? at<void *>(pl, gAd.cData) : nullptr;
+    uint32_t myId = (myData && gAd.dServerId) ? at<uint32_t>(myData, gAd.dServerId) : 0;
+    std::string myName = (myData && gAd.dName) ? monoString(at<void *>(myData, gAd.dName)) : "";
+    void *party = gAd.gParty ? at<void *>(g, gAd.gParty) : nullptr;
+    int members = listCount(party);
+    char buf[320];
+    if (pl && (members > 0 || config().addonPartySolo)) {  // you first
+        void *det = (myData && gAd.dDetails) ? at<void *>(myData, gAd.dDetails) : nullptr;
+        int hp = det && gAd.hHealth ? at<int32_t>(det, gAd.hHealth) : 0, mhp = det && gAd.hMaxHealth ? at<int32_t>(det, gAd.hMaxHealth) : 0;
+        int en = det && gAd.hEnergy ? at<int32_t>(det, gAd.hEnergy) : 0, men = det && gAd.hMaxEnergy ? at<int32_t>(det, gAd.hMaxEnergy) : 0;
+        snprintf(buf, sizeof(buf), "R|1|%s|%d|%.3f|%.3f|1|%d|-1|%s\n",
+                 classTypeName(myData && gAd.dClass ? at<int32_t>(myData, gAd.dClass) : -1).c_str(), 0,
+                 mhp > 0 ? std::min(1.0f, (float) hp / mhp) : -1.0f, men > 0 ? std::min(1.0f, (float) en / men) : -1.0f,
+                 gAd.cCombat ? (int) at<bool>(pl, gAd.cCombat) : 0, myName.c_str());
+        out += buf;
+        if (gAd.cEffects) appendPlayerEffects(at<void *>(pl, gAd.cEffects), pl, out, 'B');
+    }
+    float me[3] = {0, 0, 0};
+    bool haveMe = false;
+    if (pl && gAd.getPos) {
+        if (void *boxed = invoke(gAd.getPos, pl)) { memcpy(me, gA.object_unbox(boxed), sizeof(me)); haveMe = true; }
+    }
+    if (config().addonRaid && haveMe) {  // raid mode: every player around you, closest first, up to 40
+        out = "G|1\n" + out;
+        std::vector<std::pair<float, void *>> near;
+        void *pcs = gAd.gPcs ? at<void *>(g, gAd.gPcs) : nullptr;
+        float rr = config().addonRaidRange.load();
+        for (int i = 0, n = listCount(pcs); i < n && i < 1000; i++) {
+            void *pc = listItem(pcs, i);
+            if (!pc || !gAd.pPos) continue;
+            const float *p = &at<float>(pc, gAd.pPos);
+            float dx = p[0] - me[0], dz = p[2] - me[2], d2 = dx * dx + dz * dz;
+            if (d2 <= rr * rr) near.emplace_back(d2, pc);
+        }
+        std::sort(near.begin(), near.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+        float range = gAd.selectDist > 0 ? (float) gAd.selectDist : 20.0f;
+        // Fixed slots, so frames don't jump around: a player keeps their slot while within range + 5 m;
+        // a freed slot stays empty until the next newcomer (closest first) takes it.
+        static std::vector<int> slots(39, -1);
+        std::map<int, std::pair<float, void *>> keep;  // id -> (distance^2, pc), within range + 5 m
+        float kr = rr + 5.0f;
+        for (int i = 0, n = listCount(pcs); i < n && i < 1000; i++) {
+            void *pc = listItem(pcs, i);
+            if (!pc || !gAd.pPos || !gAd.pId) continue;
+            const float *p = &at<float>(pc, gAd.pPos);
+            float dx = p[0] - me[0], dz = p[2] - me[2], d2 = dx * dx + dz * dz;
+            if (d2 <= kr * kr) keep[at<int32_t>(pc, gAd.pId)] = {d2, pc};
+        }
+        std::set<int> placed;
+        for (int &s : slots) {
+            if (s >= 0 && !keep.count(s)) s = -1;  // left
+            if (s >= 0) placed.insert(s);
+        }
+        for (auto &nv : near) {  // newcomers, closest first, into the first free slots
+            int id = gAd.pId ? at<int32_t>(nv.second, gAd.pId) : -1;
+            if (id < 0 || placed.count(id)) continue;
+            auto freeSlot = std::find(slots.begin(), slots.end(), -1);
+            if (freeSlot == slots.end()) break;
+            *freeSlot = id;
+            placed.insert(id);
+        }
+        int last = -1;
+        for (int i = 0; i < (int) slots.size(); i++) if (slots[i] >= 0) last = i;
+        for (int i = 0; i <= last; i++) {
+            if (slots[i] < 0) { out += "E\n"; continue; }  // an empty slot keeps its place
+            void *pc = keep[slots[i]].second;
+            float d2 = keep[slots[i]].first;
+            float hp = gAd.pPct ? std::min(100, std::max(0, at<int32_t>(pc, gAd.pPct))) / 100.0f : -1.0f;
+            std::string name = gAd.pName ? monoString(at<void *>(pc, gAd.pName)) : "";
+            snprintf(buf, sizeof(buf), "R|0|%s|%d|%.3f|-1|%d|%d|%d|%s\n",
+                     classTypeName(gAd.pClass ? at<int32_t>(pc, gAd.pClass) : -1).c_str(),
+                     gAd.pLevel ? at<int32_t>(pc, gAd.pLevel) : 0, hp, (int) (d2 <= range * range),
+                     gAd.pCombat ? (int) at<bool>(pc, gAd.pCombat) : 0, gAd.pId ? at<int32_t>(pc, gAd.pId) : -1, name.c_str());
+            out += buf;
+            if (gAd.pEffects) appendPlayerEffects(at<void *>(pc, gAd.pEffects), pc, out, 'B');
+        }
+        std::lock_guard<std::mutex> l(gSnapLock);
+        gParty.swap(out);
+        return;
+    }
+    for (int i = 0; i < members && i < 12; i++) {
+        void *m = listItem(party, i);
+        if (!m) continue;
+        int id = gAd.sId ? at<int32_t>(m, gAd.sId) : -1;
+        std::string name = gAd.sName ? monoString(at<void *>(m, gAd.sName)) : "";
+        if ((myId && (uint32_t) id == myId) || (!myName.empty() && name == myName)) continue;  // that's you
+        void *pc = gAd.sLink ? at<void *>(m, gAd.sLink) : nullptr;  // in the world near you, or null
+        float hp = (pc && gAd.pPct) ? std::min(100, std::max(0, at<int32_t>(pc, gAd.pPct))) / 100.0f : -1.0f;
+        bool inRange = false;
+        if (pc && haveMe && gAd.pPos) {
+            const float *p = &at<float>(pc, gAd.pPos);
+            float dx = p[0] - me[0], dz = p[2] - me[2];
+            float range = gAd.selectDist > 0 ? (float) gAd.selectDist : 40.0f;  // the game's selection range
+            inRange = dx * dx + dz * dz < range * range;
+        }
+        snprintf(buf, sizeof(buf), "R|0|%s|%d|%.3f|-1|%d|%d|%d|%s\n",
+                 classTypeName(gAd.pClass ? at<int32_t>(m, gAd.pClass) : -1).c_str(), gAd.sLevel ? at<int32_t>(m, gAd.sLevel) : 0,
+                 hp, (int) inRange, (pc && gAd.pCombat) ? (int) at<bool>(pc, gAd.pCombat) : 0, id, name.c_str());
+        out += buf;
+        if (pc && gAd.pEffects) appendPlayerEffects(at<void *>(pc, gAd.pEffects), pc, out, 'B');
+    }
+    std::lock_guard<std::mutex> l(gSnapLock);
+    gParty.swap(out);
+}
+
+// Tap on a party frame -> select that member, the way the game's own party list does
+// (CUI_PartyMember.PlayerSelected on the game's widget for them). Only in your zone and within the
+// game's normal selection range (CommonValues.HW_PLAYER_MAX_SELECT_DISTANCE).
+std::atomic<int> gSelectRequest{-1};
+std::string gSelectNote;  // "id|message" for the overlay, briefly
+double gSelectNoteAt = 0;
+
+void handleSelectRequest(void *g) {
+    int id = gSelectRequest.exchange(-1);
+    if (id < 0 || !g) return;
+    auto note = [&](const char *msg) {
+        std::lock_guard<std::mutex> l(gSnapLock);
+        gSelectNote = std::to_string(id) + "|" + msg;
+        gSelectNoteAt = nowSec();
+    };
+    void *pl = gAd.gPlayer ? at<void *>(g, gAd.gPlayer) : nullptr;
+    void *myData = (pl && gAd.cData) ? at<void *>(pl, gAd.cData) : nullptr;
+    void *party = gAd.gParty ? at<void *>(g, gAd.gParty) : nullptr;
+    void *member = nullptr;
+    for (int i = 0, n = listCount(party); i < n && i < 12; i++) {
+        void *m = listItem(party, i);
+        if (m && gAd.sId && at<int32_t>(m, gAd.sId) == id) member = m;
+    }
+    if (pl && !member) {  // raid mode: someone around you who isn't in your party
+        static const void *selectEntity = nullptr;
+        static size_t modelCtrl = 0;
+        static bool looked = false;
+        if (!looked) {
+            looked = true;
+            selectEntity = gKG ? findMethod(gKG, "SelectEntityWithIndex", 3) : nullptr;
+            modelCtrl = instOff(findClass("CCharacter"), "m_modelController");
+            LOGI("addons: raid select %d model %zx", !!selectEntity, modelCtrl);
+        }
+        void *pcs = gAd.gPcs ? at<void *>(g, gAd.gPcs) : nullptr;
+        void *pc = nullptr;
+        for (int i = 0, n = listCount(pcs); i < n && i < 1000 && !pc; i++) {
+            void *e = listItem(pcs, i);
+            if (e && gAd.pId && at<int32_t>(e, gAd.pId) == id) pc = e;
+        }
+        if (!pc) return note("Out of range");
+        void *boxedMe = gAd.getPos ? invoke(gAd.getPos, pl) : nullptr;
+        if (!boxedMe) return;
+        float mp[3];
+        memcpy(mp, gA.object_unbox(boxedMe), sizeof(mp));
+        const float *p = &at<float>(pc, gAd.pPos);
+        float dx = p[0] - mp[0], dz = p[2] - mp[2], range = gAd.selectDist > 0 ? (float) gAd.selectDist : 20.0f;
+        if (dx * dx + dz * dz > range * range) return note("Out of range");
+        void *full = gAd.pFull ? at<void *>(pc, gAd.pFull) : nullptr;
+        void *entity = (full && modelCtrl) ? at<void *>(full, modelCtrl) : nullptr;
+        if (!entity || !selectEntity) return note("Can't select");
+        bool a = false, b = false;  // the game's own selection of that player's model
+        void *args[3] = {entity, &a, &b};
+        invoke(selectEntity, g, args);
+        return;
+    }
+    if (!pl || !member) return note("Not in your party");
+    if (gAd.sZone && gAd.dZone && myData && at<int32_t>(member, gAd.sZone) != (int32_t) at<uint32_t>(myData, gAd.dZone))
+        return note("Other zone");
+    void *pc = gAd.sLink ? at<void *>(member, gAd.sLink) : nullptr;
+    if (!pc) return note("Out of range");
+    float me[3];
+    void *boxed = gAd.getPos ? invoke(gAd.getPos, pl) : nullptr;
+    if (!boxed) return;
+    memcpy(me, gA.object_unbox(boxed), sizeof(me));
+    const float *p = &at<float>(pc, gAd.pPos);
+    float dx = p[0] - me[0], dz = p[2] - me[2];
+    float range = gAd.selectDist > 0 ? (float) gAd.selectDist : 30.0f;
+    if (dx * dx + dz * dz > range * range) return note("Out of range");
+    // the game's party widget for this member
+    if (!gAd.findAll || !gAd.pmType || !gAd.pmSelected) return note("Can't select");
+    void *args[1] = {gAd.pmType};
+    void *arr = invoke(gAd.findAll, nullptr, args);
+    int n = arr ? (int) at<uintptr_t>(arr, 0x18) : 0;
+    for (int i = 0; i < n && i < 32; i++) {
+        void *w = at<void *>(arr, 0x20 + (size_t) i * 8);
+        if (w && alive(w) && gAd.pmServerId && at<int32_t>(w, gAd.pmServerId) == id) {
+            invoke(gAd.pmSelected, w);
+            return;
+        }
+    }
+    note("Can't select");
+}
+
+// Your skills -> the effects they apply (for "only my spells"). icons/status/skills.txt lines are
+// "skill id <tab> effect name <tab> skill name" (the game's skill list). Your character's skills:
+// CCharacter.m_Skills -> CSkill.m_skillTemplate -> its name field; matched by skill name.
+void refreshMyEffects(void *pl) {
+    static std::map<std::string, std::string> byName;  // skill name -> effect name
+    static bool loaded = false;
+    static size_t skillsOff = 0, tplOff = 0, nameOff = 0;
+    if (!loaded) {
+        loaded = true;
+        std::string s;
+        if (readFile(path("icons/status/skills.txt"), s)) {
+            size_t pos = 0;
+            while (pos < s.size()) {
+                size_t e = s.find('\n', pos);
+                std::string line = s.substr(pos, e == std::string::npos ? std::string::npos : e - pos);
+                pos = e == std::string::npos ? s.size() : e + 1;
+                while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();  // Windows line ends
+                size_t t1 = line.find('\t'), t2 = t1 == std::string::npos ? t1 : line.find('\t', t1 + 1);
+                if (t2 != std::string::npos) byName[line.substr(t2 + 1)] = line.substr(t1 + 1, t2 - t1 - 1);
+            }
+        }
+        skillsOff = instOff(findClass("CCharacter"), "m_Skills");
+        tplOff = instOff(findClass("CSkill"), "m_skillTemplate");
+        size_t n = gA.image_get_class_count(gGame);
+        for (size_t i = 0; i < n && !nameOff; i++) {
+            void *k = gA.image_get_class(gGame, i);
+            if (!k || strcmp(gA.class_get_name(k), "SkillTemplate") != 0 ||
+                strcmp(gA.class_get_namespace(k), "Balance.Model.Templates.Skills.Client") != 0)
+                continue;
+            nameOff = instOff(k, "Name");
+            for (void *c = k; c && !nameOff; c = gA.class_get_parent(c)) {  // else a string field "...name..."
+                void *it = nullptr;
+                while (void *f = gA.class_get_fields(c, &it)) {
+                    if (gA.field_get_flags(f) & (kFieldStatic | kFieldLiteral)) continue;
+                    std::string fn = gA.field_get_name(f), l = fn;
+                    for (char &ch : l) ch = (char) tolower((unsigned char) ch);
+                    if (typeName(gA.field_get_type(f)) == "System.String" && l.find("name") != std::string::npos &&
+                        l.find("icon") == std::string::npos) { nameOff = gA.field_get_offset(f); break; }
+                }
+            }
+        }
+        LOGI("addons: my spells: %zu skills mapped by name, skills %zx template %zx name %zx", byName.size(), skillsOff,
+             tplOff, nameOff);
+    }
+    if (!pl || !skillsOff || !tplOff || !nameOff || byName.empty()) return;
+    void *list = at<void *>(pl, skillsOff);
+    std::set<std::string> mine;
+    int n = listCount(list), matched = 0;
+    for (int i = 0; i < n && i < 300; i++) {
+        void *sk = listItem(list, i);
+        void *tpl = sk ? at<void *>(sk, tplOff) : nullptr;
+        if (!tpl) continue;
+        std::string nm = monoString(at<void *>(tpl, nameOff));
+        static int raw = 0;
+        if (raw < 8) { raw++; LOGI("addons: my spells: skill %d name '%s'", i, nm.c_str()); }
+        auto it = byName.find(nm);
+        if (it != byName.end()) { mine.insert(it->second); matched++; }
+    }
+    static int logs = 0;
+    if (logs++ < 3) {
+        std::string list_;
+        for (const auto &m : mine) list_ += m + ", ";
+        LOGI("addons: my spells: %d of %d skills apply effects: %s", matched, n, list_.substr(0, 300).c_str());
+    }
+    gMyEffects.swap(mine);
+    gMyEffectsKnown = !gMyEffects.empty();
+}
+
+// The game's own party list (CUI_PartyMember entries): hidden / shown again. Hidden ones can't be
+// found again by type, so the ones we hid are remembered.
+std::set<void *> gHiddenParty;
+void applyGameParty() {
+    static const void *getGo = nullptr, *setActive = nullptr;
+    static bool looked = false;
+    if (!looked) {
+        looked = true;
+        if (void *k = findClassIn("UnityEngine.CoreModule.dll", "UnityEngine", "Component")) getGo = findMethod(k, "get_gameObject", 0);
+        if (void *k = findClassIn("UnityEngine.CoreModule.dll", "UnityEngine", "GameObject")) setActive = findMethod(k, "SetActive", 1);
+    }
+    if (!getGo || !setActive) return;
+    bool hide = config().addonHideGameParty.load();
+    if (hide && gAd.findAll && gAd.pmType) {
+        void *args[1] = {gAd.pmType};
+        void *arr = invoke(gAd.findAll, nullptr, args);
+        int n = arr ? (int) at<uintptr_t>(arr, 0x18) : 0;
+        for (int i = 0; i < n && i < 32; i++) {
+            void *w = at<void *>(arr, 0x20 + (size_t) i * 8);
+            void *go = (w && alive(w)) ? invoke(getGo, w) : nullptr;
+            if (!go) continue;
+            bool off = false;
+            void *a[1] = {&off};
+            invoke(setActive, go, a);
+            gHiddenParty.insert(go);
+        }
+    } else if (!hide && !gHiddenParty.empty()) {
+        for (void *go : gHiddenParty) {
+            if (!alive(go)) continue;
+            bool on = true;
+            void *a[1] = {&on};
+            invoke(setActive, go, a);
+        }
+        gHiddenParty.clear();
+    }
+}
+
+void buildMeter() {
+    std::string out;
+    std::lock_guard<std::mutex> l(gMeterLock);
+    double now = nowSec();
+    // current (or last) fight: the hits since the last quiet spell of 10 s or more
+    size_t start = gHits.empty() ? 0 : gHits.size() - 1;
+    while (start > 0 && gHits[start].t - gHits[start - 1].t < 10.0) start--;
+    struct Sum { long long total = 0; int hits = 0, crits = 0; };
+    for (int seg = 0; seg < 2; seg++) {
+        size_t from = seg == 0 ? start : 0;
+        std::map<int, Sum> sums;
+        long long total = 0;
+        for (size_t i = from; i < gHits.size(); i++) {
+            const Hit &h = gHits[i];
+            if (config().addonMeterHeal) {  // healing done: negative amounts, on anyone
+                if (h.damage >= 0) continue;
+            } else if (!h.targetMob || h.damage <= 0) continue;  // damage to mobs only (not duels)
+            Sum &s = sums[h.caster];
+            int amount = h.damage < 0 ? -h.damage : h.damage;
+            s.total += amount;
+            s.hits++;
+            if (h.crit) s.crits++;
+            total += amount;
+        }
+        double t0 = from < gHits.size() ? gHits[from].t : now, t1 = gHits.empty() ? now : gHits.back().t;
+        if (seg == 0 && !gHits.empty() && now - gHits.back().t < 10.0) t1 = now;  // fight still going
+        double dur = std::max(1.0, t1 - t0);
+        char buf[200];
+        snprintf(buf, sizeof(buf), "M|%d|%.1f|%lld|%d\n", seg, dur, total, (int) (seg == 0 && !gHits.empty() && now - gHits.back().t < 10.0));
+        out += buf;
+        std::vector<std::pair<int, Sum>> rows(sums.begin(), sums.end());
+        std::sort(rows.begin(), rows.end(), [](const auto &a, const auto &b) { return a.second.total > b.second.total; });
+        for (size_t r = 0; r < rows.size() && r < 25; r++) {
+            const Who &w = gWho[rows[r].first];
+            std::string name = w.name.empty() ? "Player " + std::to_string(rows[r].first) : w.name;
+            snprintf(buf, sizeof(buf), "C|%d|%d|%lld|%d|%d|%s|%s\n", seg, (int) w.me, rows[r].second.total,
+                     rows[r].second.hits, rows[r].second.crits, classTypeName(w.cls).c_str(), name.c_str());
+            out += buf;
+        }
+    }
+    std::lock_guard<std::mutex> s(gSnapLock);
+    gMeter.swap(out);
+}
+
+std::atomic<bool> gAddonInWorld{false}, gAddonInCombat{false};
+
+void addonsOnMainThread() {
+    void *g = staticObj(fGInst);
+    if ((!config().addonNameplates || !config().addonHideGameNames) && !gHiddenLabels.empty())
+        restoreGameLabels(g, {});  // plates (or hiding) turned off: the game's names come back
+    if (!config().addonNameplates && !config().addonMeter && !config().addonParty) return;
+    lookAddons();
+    void *pl = (g && gAd.gPlayer) ? at<void *>(g, gAd.gPlayer) : nullptr;
+    gAddonInWorld = pl != nullptr;
+    gAddonInCombat = pl && gAd.cCombat && at<bool>(pl, gAd.cCombat);
+    gNetClock = -1;  // the game's network clock, once per frame
+    if (pl && gAd.cController && gAd.ctrlNet && gAd.netTime) {
+        void *ctrl = at<void *>(pl, gAd.cController);
+        void *net = ctrl ? at<void *>(ctrl, gAd.ctrlNet) : nullptr;
+        if (void *boxed = net ? invoke(gAd.netTime, net) : nullptr) gNetClock = *reinterpret_cast<double *>(gA.object_unbox(boxed));
+    }
+    gClocks[0] = gClocks[1] = -1;
+    if (void *b = gAd.unityRealtime ? invoke(gAd.unityRealtime, nullptr) : nullptr)
+        gClocks[0] = *reinterpret_cast<float *>(gA.object_unbox(b));
+    if (void *b = gAd.unityTime ? invoke(gAd.unityTime, nullptr) : nullptr)
+        gClocks[1] = *reinterpret_cast<float *>(gA.object_unbox(b));
+    gClocks[2] = gNetClock;
+    if (config().addonNameplates) buildPlates(g);
+    static int frame = 0;
+    ++frame;
+    if (frame % 60 == 1) {  // the effect lists' choices (about once a second)
+        refreshFilter(gFilterPlates);
+        refreshFilter(gFilterParty);
+        applyGameParty();
+    }
+    if (frame % 300 == 2 && (config().addonPlatesMine || config().addonPlatesMineEnemies || config().addonPartyMine))
+        refreshMyEffects(pl);
+    if (config().addonMeter && frame % 15 == 0) {  // a few times a second is plenty
+        resolveNames(g);
+        buildMeter();
+    }
+    if (config().addonParty && pl && frame % 3 == 0) buildParty(g);
+    if (config().addonParty) handleSelectRequest(g);
+    if (!config().addonNameplates && frame % 60 == 0) {  // effect timers (the plates prune them otherwise)
+        double wall = nowSec();
+        for (auto it = gEffectSeen.begin(); it != gEffectSeen.end();)
+            it = (wall - it->second.second > 10.0) ? gEffectSeen.erase(it) : std::next(it);
+    }
+}
+
 std::atomic<bool> gReadyForTicks{false};
 
 void (*orig_CtrlUpdate)(void *, const void *) = nullptr;
@@ -678,10 +1902,9 @@ void *worldThread(void *) {
         return nullptr;
     }
     writeDump();
-    if (!config().worldTweaks) {
-        LOGI("world: world_tweaks=0, draw limits left alone");
-        return nullptr;
-    }
+    if (!config().worldTweaks) LOGI("world: world_tweaks=0, draw limits left alone");
+    resolve();
+    hookDamage();
     gReadyForTicks = true;
     void *ctrl = findClass("CController");
     const void *upd = ctrl ? findMethod(ctrl, "Update", 0) : nullptr;
@@ -703,7 +1926,27 @@ void worldTick() {
     static int frame = 0;
     if (++frame % 120 == 0) applyOnMainThread();  // about every 2 s
     holdScenery();                               // every frame: the game recomputes it
+    if (config().worldTweaks) holdZoom();
+    addonsOnMainThread();
 }
+
+std::string addonsSnapshot() {
+    std::lock_guard<std::mutex> l(gSnapLock);
+    if (!config().addonNameplates || nowSec() - gPlatesAt > 1.0) gPlates.clear();  // stale: the game isn't ticking
+    // W = in the world (the overlay hides the meter on the title screen / character select)
+    return std::string("V|1\n") + (gAddonInWorld ? (gAddonInCombat ? "W|1|1\n" : "W|1|0\n") : "") + gPlates +
+           (config().addonMeter && gAddonInWorld ? gMeter : std::string()) +
+           (config().addonParty && gAddonInWorld ? gParty : std::string()) +
+           (!gSelectNote.empty() && nowSec() - gSelectNoteAt < 2.0 ? "N|" + gSelectNote + "\n" : std::string());
+}
+
+void addonsMeterReset() {
+    std::lock_guard<std::mutex> l(gMeterLock);
+    gHits.clear();
+    gMeterStart = 0;
+}
+
+void addonsSelectMember(int serverId) { gSelectRequest = serverId; }  // done on the game's thread
 
 void startWorldTweaks() {
     pthread_t t;

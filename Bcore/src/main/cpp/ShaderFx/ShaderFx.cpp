@@ -764,30 +764,70 @@ void loadLut(const std::string &name) {
     LOGI("loaded LUT '%s' (%d^3)", name.c_str(), size);
 }
 
+// The settings files live on /sdcard, a FUSE filesystem: a stat() there can take milliseconds
+// (BlueStacks especially), which is a hitch when done on the render thread. A background thread
+// stats them once a second; the render thread only compares the numbers it left.
+std::atomic<long> gWatchConfig{-2}, gWatchPreset{-2}, gWatchLut{-2};
+std::mutex gWatchLock;
+std::string gWatchPresetName, gWatchLutName;
+
+void *fileWatcher(void *) {
+    for (;;) {
+        std::string preset, lut;
+        {
+            std::lock_guard<std::mutex> g(gWatchLock);
+            preset = gWatchPresetName;
+            lut = gWatchLutName;
+        }
+        gWatchConfig = mtimeOf(path("config.txt"));
+        gWatchPreset = preset.empty() ? -2 : mtimeOf(path(preset + ".frag"));
+        gWatchLut = lut.empty() ? -1 : mtimeOf(path(lut));
+        sleep(1);
+    }
+    return nullptr;
+}
+
 void checkForChanges() {
+    static bool watcherStarted = false;
     bool forced = config().forceReload.exchange(false);
-    if (!forced && ++gFx.framesSinceCheck < kReloadCheckInterval && gFx.loadedGeneration >= 0) return;
+    bool first = gFx.loadedGeneration < 0;
+    if (!forced && !first && ++gFx.framesSinceCheck < kReloadCheckInterval) return;
     gFx.framesSinceCheck = 0;
     if (forced) {
         gFx.configMtime = -2;
         gFx.loadedPresetMtime = -2;
         gFx.loadedLutMtime = -2;
     }
+    if (!watcherStarted) {
+        watcherStarted = true;
+        pthread_t t;
+        if (pthread_create(&t, nullptr, fileWatcher, nullptr) == 0) pthread_detach(t);
+    }
 
-    long configMtime = mtimeOf(path("config.txt"));
+    // first check / forced reload: look at the files now; otherwise use the watcher's numbers
+    long configMtime = (first || forced) ? mtimeOf(path("config.txt")) : gWatchConfig.load();
     if (configMtime != gFx.configMtime) {
         gFx.configMtime = configMtime;
         loadConfig();
     }
     std::string preset = currentPreset();
     int generation = config().generation.load();
-    if (generation != gFx.loadedGeneration || preset != gFx.loadedPreset ||
-        mtimeOf(path(preset + ".frag")) != gFx.loadedPresetMtime) {
-        loadPreset(preset);
+    bool presetFileChanged = (first || forced) ? true : gWatchPreset.load() != gFx.loadedPresetMtime;
+    if (generation != gFx.loadedGeneration || preset != gFx.loadedPreset || presetFileChanged) {
+        if (generation != gFx.loadedGeneration || preset != gFx.loadedPreset || first || forced ||
+            mtimeOf(path(preset + ".frag")) != gFx.loadedPresetMtime) {
+            loadPreset(preset);
+        }
     }
     std::string lut = currentLut();
-    if (lut != gFx.loadedLut || (!lut.empty() && mtimeOf(path(lut)) != gFx.loadedLutMtime)) {
+    bool lutFileChanged = !lut.empty() && ((first || forced) || gWatchLut.load() != gFx.loadedLutMtime);
+    if (lut != gFx.loadedLut || (lutFileChanged && mtimeOf(path(lut)) != gFx.loadedLutMtime)) {
         loadLut(lut);
+    }
+    {
+        std::lock_guard<std::mutex> g(gWatchLock);
+        gWatchPresetName = preset;
+        gWatchLutName = lut;
     }
     gFx.loadedGeneration = generation;
 }
@@ -1769,6 +1809,21 @@ Java_top_niunaijun_blackbox_closecode_ShaderFxNative_resetPreset(JNIEnv *env, jc
     env->ReleaseStringUTFChars(jname, name);
     fx::config().forceReload = true;
     return found;
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_top_niunaijun_blackbox_closecode_ShaderFxNative_addonFrame(JNIEnv *env, jclass) {
+    return env->NewStringUTF(fx::addonsSnapshot().c_str());
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_top_niunaijun_blackbox_closecode_ShaderFxNative_addonMeterReset(JNIEnv *, jclass) {
+    fx::addonsMeterReset();
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_top_niunaijun_blackbox_closecode_ShaderFxNative_addonSelectMember(JNIEnv *, jclass, jint serverId) {
+    fx::addonsSelectMember(serverId);
 }
 
 __attribute__((constructor)) static void shaderfx_init() {

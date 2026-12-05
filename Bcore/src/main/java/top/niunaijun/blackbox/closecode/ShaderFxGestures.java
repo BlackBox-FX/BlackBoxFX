@@ -46,6 +46,7 @@ final class ShaderFxGestures implements Application.ActivityLifecycleCallbacks {
                 new Class<?>[]{Window.Callback.class},
                 new TouchObserver(activity, current)));
         Slog.d(TAG, "gesture controls attached to " + activity.getClass().getName());
+        if (isUnityActivity(activity.getClass())) ShaderFxAddons.attach(activity);
     }
 
     private static boolean isOurs(Window.Callback callback) {

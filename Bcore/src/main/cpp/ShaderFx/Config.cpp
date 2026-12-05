@@ -287,6 +287,22 @@ void loadConfig() {
         else if (key == "world_entity_distance") c.worldEntityDistance = std::max(45.0f, std::min(90.0f, f));  // 45..90 m
         else if (key == "world_terrain_distance") c.worldTerrainDistance = f;
         else if (key == "thermal_limit") c.thermalLimit = f;
+        else if (key == "addon_nameplates") c.addonNameplates = parseBool(v);
+        else if (key == "addon_plates_players") c.addonPlatesPlayers = parseBool(v);
+        else if (key == "addon_plates_npcs") c.addonPlatesNpcs = parseBool(v);
+        else if (key == "addon_hide_names") c.addonHideGameNames = parseBool(v);
+        else if (key == "addon_plate_distance") c.addonPlateDistance = std::max(10.0f, std::min(90.0f, f));
+        else if (key == "addon_meter") c.addonMeter = parseBool(v);
+        else if (key == "addon_party") c.addonParty = parseBool(v);
+        else if (key == "addon_party_solo") c.addonPartySolo = parseBool(v);
+        else if (key == "addon_plates_mine") c.addonPlatesMine = parseBool(v);
+        else if (key == "addon_plates_mine_enemies") c.addonPlatesMineEnemies = parseBool(v);
+        else if (key == "addon_party_mine") c.addonPartyMine = parseBool(v);
+        else if (key == "addon_hide_game_party") c.addonHideGameParty = parseBool(v);
+        else if (key == "addon_raid") c.addonRaid = parseBool(v);
+        else if (key == "addon_meter_mode") c.addonMeterHeal = (v == "healing");
+        else if (key == "world_zoom_out") c.worldZoomOut = std::max(1.0f, std::min(2.0f, f));
+        else if (key == "addon_raid_range") c.addonRaidRange = std::max(20.0f, std::min(150.0f, f));
         else if (key == "preset" && !v.empty()) {
             std::lock_guard<std::mutex> g(c.lock);
             c.preset = v;

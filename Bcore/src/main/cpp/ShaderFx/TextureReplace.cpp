@@ -563,16 +563,21 @@ constexpr GLenum kBc7 = 0x8E8C, kBc7Srgb = 0x8E8D;  // GL_COMPRESSED_RGBA_BPTC_U
 constexpr GLenum kAstc = 0x93B0, kAstcSrgb = 0x93D0;  // GL_COMPRESSED_RGBA_ASTC_4x4 / SRGB8_ALPHA8_ASTC_4x4
 
 // The file is memory-mapped (no read into a heap copy): the GPU upload reads straight from it.
+// The file is read with one large read() into a per-thread buffer that is reused for every
+// texture (no allocation per texture). One big sequential read is much faster than memory-mapping
+// on /sdcard, which is a FUSE filesystem (on BlueStacks especially: mmap page faults became many
+// small round trips while the texture uploaded = hitches).
 struct MappedFile {
     const uint8_t *ptr = nullptr;
     size_t len = 0;
-    MappedFile() = default;
-    MappedFile(const MappedFile &) = delete;
-    MappedFile &operator=(const MappedFile &) = delete;
-    ~MappedFile() { if (ptr) munmap(const_cast<uint8_t *>(ptr), len); }
     size_t size() const { return len; }
     const uint8_t &operator[](size_t i) const { return ptr[i]; }
 };
+
+std::vector<uint8_t> &readBuffer() {
+    thread_local std::vector<uint8_t> buf;
+    return buf;
+}
 
 struct Ktx {
     int w = 0, h = 0;
@@ -608,11 +613,18 @@ bool loadKtx(const std::string &key, Ktx &k) {
     if (fd < 0) return false;
     struct stat st {};
     if (fstat(fd, &st) != 0 || st.st_size < 68) { close(fd); return false; }
-    void *m = mmap(nullptr, (size_t) st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    std::vector<uint8_t> &buf = readBuffer();
+    if (buf.size() < (size_t) st.st_size) buf.resize((size_t) st.st_size);
+    size_t got = 0;
+    while (got < (size_t) st.st_size) {
+        ssize_t r = read(fd, buf.data() + got, (size_t) st.st_size - got);
+        if (r <= 0) break;
+        got += (size_t) r;
+    }
     close(fd);
-    if (m == MAP_FAILED) return false;
-    k.file.ptr = static_cast<const uint8_t *>(m);
-    k.file.len = (size_t) st.st_size;
+    if (got != (size_t) st.st_size) return false;
+    k.file.ptr = buf.data();
+    k.file.len = got;
     auto u32 = [&](size_t off) { uint32_t v; memcpy(&v, &k.file[off], 4); return v; };
     k.internal = u32(28);
     if (k.file[0] != 0xAB || u32(12) != 0x04030201 || (k.internal != kBc7 && k.internal != kAstc)) {

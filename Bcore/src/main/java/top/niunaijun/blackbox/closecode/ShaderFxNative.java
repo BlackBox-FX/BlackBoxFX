@@ -19,4 +19,12 @@ public final class ShaderFxNative {
     public static native void reload();
 
     public static native boolean resetPreset(String name);
+
+    /** Addons overlay data: nameplates + damage meter lines (see WorldFx.cpp addonsSnapshot). */
+    public static native String addonFrame();
+
+    public static native void addonMeterReset();
+
+    /** A party frame was tapped: select that member (in your zone and within the game's selection range). */
+    public static native void addonSelectMember(int serverId);
 }

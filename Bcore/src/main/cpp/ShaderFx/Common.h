@@ -80,6 +80,24 @@ struct Config {
     std::atomic<float> worldEntityDistance{80.0f};  // metres; game: 45 (server sends ~420)
     std::atomic<float> worldTerrainDistance{600.0f};  // metres; game: max 200
 
+    // Addons (AddonsFx in WorldFx.cpp + ShaderFxAddons.java): live on/off from the Addons tab.
+    std::atomic<bool> addonNameplates{false};
+    std::atomic<bool> addonPlatesPlayers{true};   // other players' plates
+    std::atomic<bool> addonPlatesNpcs{false};     // friendly NPCs (shopkeepers, quest givers)
+    std::atomic<bool> addonHideGameNames{true};   // hide the game's own name label where a plate replaces it
+    std::atomic<float> addonPlateDistance{40.0f}; // metres
+    std::atomic<bool> addonMeter{false};
+    std::atomic<bool> addonParty{false};       // party frames (healing): you + party members, HoTs / debuffs
+    std::atomic<bool> addonPartySolo{true};    // show your own frame when you're not in a party
+    std::atomic<bool> addonPlatesMine{false};  // player nameplates: only effects your own skills apply
+    std::atomic<bool> addonPlatesMineEnemies{false};  // enemy nameplates: only effects your own skills apply
+    std::atomic<bool> addonPartyMine{false};   // party frames: only effects your own skills apply
+    std::atomic<bool> addonHideGameParty{false};  // hide the game's own party list
+    std::atomic<bool> addonMeterHeal{false};   // damage meter shows healing done instead of damage
+    std::atomic<float> worldZoomOut{1.6667f};  // camera max zoom-out x this (game 4.2 -> 7)
+    std::atomic<bool> addonRaid{false};        // raid mode: every player around you, as a grid
+    std::atomic<float> addonRaidRange{60.0f};  // metres
+
     std::atomic<bool> thermalGuard{false};  // heat guard removed (always off)
     std::atomic<float> thermalLimit{43.0f};
     std::atomic<int> thermalLevel{0};
@@ -150,6 +168,9 @@ bool unityScriptsRunning();
 void startDetectorHooks();
 void startWorldTweaks();
 void worldTick();  // called once per game frame from CController.Update (WorldFx hooks it)
+std::string addonsSnapshot();  // nameplates + damage meter, for the Java overlay (see WorldFx.cpp)
+void addonsMeterReset();
+void addonsSelectMember(int serverId);  // party frame tapped: select that member (game thread, checked)
 
 void runEffectBeforeUi(int fbo, int x, int y, int width, int height);
 void captureDepthNow();
