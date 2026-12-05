@@ -1613,7 +1613,10 @@ void handleSelectRequest(void *g) {
         void *m = listItem(party, i);
         if (m && gAd.sId && at<int32_t>(m, gAd.sId) == id) member = m;
     }
-    if (pl && !member) {  // raid mode: someone around you who isn't in your party
+    // Anyone near you, party member or not: the game's own selection of that player's model
+    // (CGame.SelectEntityWithIndex). Party members fall back to the game's party list below, which
+    // only works while that list is showing.
+    if (pl) {
         static const void *selectEntity = nullptr;
         static size_t modelCtrl = 0;
         static bool looked = false;
@@ -1629,21 +1632,28 @@ void handleSelectRequest(void *g) {
             void *e = listItem(pcs, i);
             if (e && gAd.pId && at<int32_t>(e, gAd.pId) == id) pc = e;
         }
-        if (!pc) return note("Out of range");
-        void *boxedMe = gAd.getPos ? invoke(gAd.getPos, pl) : nullptr;
-        if (!boxedMe) return;
-        float mp[3];
-        memcpy(mp, gA.object_unbox(boxedMe), sizeof(mp));
-        const float *p = &at<float>(pc, gAd.pPos);
-        float dx = p[0] - mp[0], dz = p[2] - mp[2], range = gAd.selectDist > 0 ? (float) gAd.selectDist : 20.0f;
-        if (dx * dx + dz * dz > range * range) return note("Out of range");
-        void *full = gAd.pFull ? at<void *>(pc, gAd.pFull) : nullptr;
-        void *entity = (full && modelCtrl) ? at<void *>(full, modelCtrl) : nullptr;
-        if (!entity || !selectEntity) return note("Can't select");
-        bool a = false, b = false;  // the game's own selection of that player's model
-        void *args[3] = {entity, &a, &b};
-        invoke(selectEntity, g, args);
-        return;
+        if (!pc && !member) return note("Out of range");
+        if (member && gAd.sZone && gAd.dZone && myData &&
+            at<int32_t>(member, gAd.sZone) != (int32_t) at<uint32_t>(myData, gAd.dZone))
+            return note("Other zone");
+        if (pc) {
+            void *boxedMe = gAd.getPos ? invoke(gAd.getPos, pl) : nullptr;
+            if (!boxedMe) return;
+            float mp[3];
+            memcpy(mp, gA.object_unbox(boxedMe), sizeof(mp));
+            const float *p = &at<float>(pc, gAd.pPos);
+            float dx = p[0] - mp[0], dz = p[2] - mp[2], range = gAd.selectDist > 0 ? (float) gAd.selectDist : 20.0f;
+            if (dx * dx + dz * dz > range * range) return note("Out of range");
+            void *full = gAd.pFull ? at<void *>(pc, gAd.pFull) : nullptr;
+            void *entity = (full && modelCtrl) ? at<void *>(full, modelCtrl) : nullptr;
+            if (entity && selectEntity) {
+                bool a = false, b = false;  // the game's own selection of that player's model
+                void *args[3] = {entity, &a, &b};
+                invoke(selectEntity, g, args);
+                return;
+            }
+            if (!member) return note("Can't select");
+        }
     }
     if (!pl || !member) return note("Not in your party");
     if (gAd.sZone && gAd.dZone && myData && at<int32_t>(member, gAd.sZone) != (int32_t) at<uint32_t>(myData, gAd.dZone))
