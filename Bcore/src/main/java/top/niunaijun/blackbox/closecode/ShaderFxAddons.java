@@ -81,6 +81,7 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
         char kind;       // E enemy, N friendly NPC, F other player, G party member
         float x, y, dist, hp;
         int level;
+        int aggro;       // enemies: 3 on you, 2 on you but slipping, 1 you're about to pull it, 4 on someone else
         boolean combat, target;
         String cls, name;
         final List<Aura> auras = new ArrayList<>();
@@ -105,6 +106,7 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
         boolean me, inRange, combat, empty;  // empty: a raid slot kept free so others don't move
         String cls, name;
         int level, id;
+        int aggro, aggroCount;  // 3 a monster is on them, 2 about to lose it, 1 about to pull it; how many
         float hp, energy;
         final List<Aura> auras = new ArrayList<>();
         final RectF rect = new RectF();  // where its frame was drawn (for taps)
@@ -138,6 +140,18 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
     private boolean raid;          // party frames in raid mode (a grid of everyone around you)
     private boolean healMode;      // the meter shows healing done
     private boolean raidEffects = true;  // effect icons in the raid grid cells
+    // aggro on the frames (addon_aggro*): which frames, early warnings, count badge, flash, tank mode
+    private boolean aggroOn = true, aggroPlates = true, aggroParty, aggroWarn = true, aggroCount = true, aggroTankMe;
+    private static final int AGGRO_RED = 0xFFE53935;
+    // timers panel (addon_timer*): off until switched on
+    private boolean timerOn;
+    private float timerX = 0.70f, timerY = 0.20f, timerDp;
+    private final RectF timerRect = new RectF(), timerPauseRect = new RectF(), timerResetRect = new RectF();
+    private final List<RectF> timerRows = new ArrayList<>();
+    private final List<Integer> timerIndex = new ArrayList<>();  // panel row -> timer in the full list
+    private int timerShown;
+    private static final int TIMER_PAUSED = 0xFFFFD54A, TIMER_IDLE = 0xFF2A2A2E, TIMER_DONE = 0xFF7A1F1C,
+            TIMER_READY = 0xFFFF6B5E;
     private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -151,7 +165,7 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
     private ShaderFxAddons(Context context) {
         super(context);
         density = context.getResources().getDisplayMetrics().density;
-        dp = platesDp = meterDp = partyDp = raidDp = density;
+        dp = platesDp = meterDp = partyDp = raidDp = timerDp = density;
         stroke.setStyle(Paint.Style.STROKE);
         setWillNotDraw(false);
         setClickable(false);
@@ -181,8 +195,9 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
             nextConfigRead = now + 1000;
             readConfig();
         }
+        if (timerOn) ShaderFxTimers.tick(System.currentTimeMillis());
         boolean had = !plates.isEmpty() || !rows[0].isEmpty() || !rows[1].isEmpty() || !party.isEmpty() || inWorld;
-        if (!platesOn && !meterOn && !partyOn) {
+        if (!platesOn && !meterOn && !partyOn && !timerOn) {
             if (had) {
                 plates.clear();
                 rows[0].clear();
@@ -210,6 +225,17 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
         partyOn = !"0".equals(cfg.get("addon_party"));
         healMode = "healing".equals(cfg.get("addon_meter_mode"));
         raidEffects = !"0".equals(cfg.get("addon_raid_effects"));
+        aggroOn = !"0".equals(cfg.get("addon_aggro"));
+        aggroPlates = !"0".equals(cfg.get("addon_aggro_plates"));
+        aggroParty = "1".equals(cfg.get("addon_aggro_party"));  // frames: off unless switched on
+        aggroWarn = !"0".equals(cfg.get("addon_aggro_warn"));
+        aggroCount = !"0".equals(cfg.get("addon_aggro_count"));
+        aggroTankMe = "1".equals(cfg.get("addon_aggro_tank"));
+        timerOn = "1".equals(cfg.get("addon_timer"));
+        if (dragging != 4) {
+            timerX = clamp(parse(cfg.get("addon_timer_x"), timerX), 0f, 0.95f);
+            timerY = clamp(parse(cfg.get("addon_timer_y"), timerY), 0f, 0.95f);
+        }
         if (dragging != 2) {
             partyX = clamp(parse(cfg.get("addon_party_x"), partyX), 0f, 0.95f);
             partyY = clamp(parse(cfg.get("addon_party_y"), partyY), 0f, 0.95f);
@@ -220,6 +246,7 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
         meterDp = density * clamp(parse(cfg.get("addon_meter_scale"), base), 0.5f, 2.5f);
         partyDp = density * clamp(parse(cfg.get("addon_party_scale"), base), 0.5f, 2.5f);
         raidDp = density * clamp(parse(cfg.get("addon_raid_scale"), base), 0.5f, 2.5f);
+        timerDp = density * clamp(parse(cfg.get("addon_timer_scale"), base), 0.5f, 2.5f);
         if (dragging != 1) {
             meterX = clamp(parse(cfg.get("addon_meter_x"), meterX), 0f, 0.95f);
             meterY = clamp(parse(cfg.get("addon_meter_y"), meterY), 0f, 0.95f);
@@ -277,6 +304,10 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
                         plates.add(p);
                         last = p;
                         break;
+                    case "Q":  // aggro of the enemy plate above, seen from you
+                        if (f.length < 2 || last == null) break;
+                        last.aggro = Integer.parseInt(f[1]);
+                        break;
                     case "A":
                         if (f.length < 7 || last == null) break;
                         Aura a = new Aura();
@@ -302,6 +333,11 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
                         m.name = f[9];
                         party.add(m);
                         lastMember = m;
+                        break;
+                    case "T":  // aggro on the party member above: state|monsters on them
+                        if (f.length < 3 || lastMember == null) break;
+                        lastMember.aggro = Integer.parseInt(f[1]);
+                        lastMember.aggroCount = Integer.parseInt(f[2]);
                         break;
                     case "N":  // a selection that didn't happen: id|reason
                         if (f.length < 3) break;
@@ -367,6 +403,10 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
             if (raid) drawRaid(canvas, w, h);
             else drawParty(canvas, w, h);
         }
+        if (timerOn && inWorld) {
+            dp = timerDp;
+            drawTimers(canvas, w, h);
+        }
     }
 
     // ---- nameplates -----------------------------------------------------------------------------
@@ -383,7 +423,9 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
         float left = cx - bw / 2, top = cy - bh / 2;
 
         int color;
-        if (p.kind == 'E') color = p.combat ? HOSTILE : HOSTILE_IDLE;
+        int threat = p.kind == 'E' ? plateAggroColor(p) : 0;
+        if (threat != 0) color = threat;
+        else if (p.kind == 'E') color = p.combat ? HOSTILE : HOSTILE_IDLE;
         else if (p.kind == 'G') color = PARTY;
         else if (p.kind == 'F') color = p.cls != null && !p.cls.isEmpty() ? classColor(p.cls) : PLAYER;
         else color = FRIENDLY;
@@ -481,6 +523,7 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
             stroke.setColor(m.combat && !far ? 0xFFB03A2E : 0xFF000000);
             stroke.setStrokeWidth(m.combat && !far ? 1.5f * dp : 1);
             c.drawRect(left, top, left + cw, top + ch, stroke);
+            drawAggro(c, m, left, top, cw, ch, 255, true);
             text.setTypeface(m.me ? narrowBold : narrow);
             text.setTextSize(10 * dp);
             text.setTextAlign(Paint.Align.LEFT);
@@ -543,6 +586,7 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
             stroke.setColor(withAlpha(m.combat ? 0xFFB03A2E : 0xFF000000, alpha));
             stroke.setStrokeWidth(m.combat ? 1.5f * dp : 1);
             c.drawRect(left, top, left + fw, top + fh, stroke);
+            drawAggro(c, m, left, top, fw, fh, alpha, false);
 
             // name and health %
             text.setTypeface(m.me ? narrowBold : narrow);
@@ -575,6 +619,50 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
                 text.setTextAlign(Paint.Align.CENTER);
                 outlined(c, noteText, left + fw / 2, top + fh / 2 + 4 * dp, 0xFFFFB74D, 255);
             }
+        }
+    }
+
+    // ---- aggro on enemy nameplates, Plater's defaults: once a monster is fighting, its usual
+    // hostile red is replaced, so red only ever means "it's on you".
+    // Normal: red = on you, yellow = you're about to pull it, blue = it's on someone else.
+    // Tank ("I'm the tank"): blue = you hold it, yellow = slipping, red = someone else has it.
+    private static final int PLATE_AGGRO = 0xFFFF1C00, PLATE_PULLING = 0xFFFFCC00, PLATE_NOAGGRO = 0xFF8080FF,
+            PLATE_TANK_SLIP = 0xFFFFFF00, PLATE_TANK_LOST = 0xFFFF0000;
+
+    private int plateAggroColor(Plate p) {
+        if (!aggroOn || !aggroPlates || p.aggro <= 0) return 0;
+        int s = p.aggro;
+        if (!aggroWarn) s = s == 2 ? 3 : s == 1 ? 4 : s;
+        if (aggroTankMe) {
+            if (s == 3) return PLATE_NOAGGRO;
+            if (s == 2 || s == 1) return PLATE_TANK_SLIP;
+            return PLATE_TANK_LOST;
+        }
+        if (s == 3 || s == 2) return PLATE_AGGRO;
+        if (s == 1) return PLATE_PULLING;
+        return PLATE_NOAGGRO;
+    }
+
+    // ---- aggro: a coloured border on the frame -------------------------------------------------
+    // Red: a monster is on them (exact, from the server). Orange: on them, but someone is close to
+    // taking it. Yellow: not on them, but close to pulling it. Tanks holding it are green instead.
+    // a blinking red box over every player a monster is attacking (red is exact, from the server)
+    private void drawAggro(Canvas c, Member m, float left, float top, float fw, float fh, int alpha, boolean raidCell) {
+        if (!aggroOn || !aggroParty || m.empty || m.aggro < 2) return;
+        if ((SystemClock.uptimeMillis() / 400) % 2 == 1) return;  // blink
+        float sw = (raidCell ? 2f : 2.5f) * dp;
+        stroke.setColor(withAlpha(AGGRO_RED, alpha));
+        stroke.setStrokeWidth(sw);
+        c.drawRect(left + sw / 2, top + sw / 2, left + fw - sw / 2, top + fh - sw / 2, stroke);
+        if (aggroCount && m.aggroCount > 1) {  // how many monsters are on them
+            float bs = 12 * dp, bx = raidCell ? left + fw - bs - 1 * dp : left + fw + 2 * dp, by = top + 1 * dp;
+            fill.setShader(null);
+            fill.setColor(withAlpha(AGGRO_RED, alpha));
+            c.drawRect(bx, by, bx + bs, by + bs, fill);
+            text.setTypeface(narrowBold);
+            text.setTextSize(10 * dp);
+            text.setTextAlign(Paint.Align.CENTER);
+            outlined(c, String.valueOf(Math.min(9, m.aggroCount)), bx + bs / 2, by + bs - 2.5f * dp, TEXT, alpha);
         }
     }
 
@@ -807,6 +895,185 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
         }
     }
 
+    // ---- timers -------------------------------------------------------------------------------------
+    // One row per timer, the whole row a button: tap to start / pause / resume (or start again
+    // when done). The square at its right resets it. Toolbar: pause all (or resume all), reset all.
+    private void drawTimers(Canvas c, int w, int h) {
+        List<ShaderFxTimers.Timer> all = ShaderFxTimers.all(), list = new ArrayList<>();
+        timerIndex.clear();
+        for (int i = 0; i < all.size(); i++) {  // only the ones ticked in the settings
+            if (!all.get(i).shown) continue;
+            list.add(all.get(i));
+            timerIndex.add(i);
+        }
+        long now = System.currentTimeMillis();
+        int shown = Math.min(20, list.size());
+        timerShown = shown;
+        float pw = 200 * dp, rh = 30 * dp, gap = 1 * dp, tool = 24 * dp, pad = 3 * dp;
+        float ph = tool + pad + Math.max(1, shown) * (rh + gap) + pad;
+        float x = clamp(timerX * w, 0, Math.max(0, w - pw)), y = clamp(timerY * h, 0, Math.max(0, h - ph));
+        timerRect.set(x, y, x + pw, y + ph);
+
+        fill.setShader(null);
+        fill.setColor(METER_BG);
+        c.drawRect(timerRect, fill);
+        fill.setColor(METER_TOOLBAR);
+        c.drawRect(x, y, x + pw, y + tool, fill);
+        stroke.setColor(0xFF000000);
+        stroke.setStrokeWidth(1);
+        c.drawRect(timerRect, stroke);
+
+        int running = 0, paused = 0;
+        for (ShaderFxTimers.Timer t : list) {
+            if (t.state == ShaderFxTimers.RUNNING) running++;
+            else if (t.state == ShaderFxTimers.PAUSED) paused++;
+        }
+        text.setTypeface(narrowBold);
+        text.setTextSize(13 * dp);
+        text.setTextAlign(Paint.Align.LEFT);
+        shadowed(c, "Timers", x + 6 * dp, y + 16.5f * dp, TEXT, 255);
+        float tw = text.measureText("Timers");
+        text.setTypeface(narrow);
+        text.setTextSize(11.5f * dp);
+        String sub = running > 0 ? running + " running" : paused > 0 ? paused + " paused" : "";
+        if (!sub.isEmpty()) shadowed(c, "·  " + sub, x + 12 * dp + tw, y + 16.5f * dp, TEXT_DIM, 255);
+        // toolbar buttons: pause all / resume all, reset all
+        timerResetRect.set(x + pw - tool * 1.3f, y, x + pw, y + tool);
+        timerPauseRect.set(timerResetRect.left - tool * 1.3f, y, timerResetRect.left, y + tool);
+        float ic = 5 * dp;
+        if (running > 0) pauseIcon(c, timerPauseRect.centerX(), timerPauseRect.centerY(), ic, TEXT_DIM);
+        else playIcon(c, timerPauseRect.centerX(), timerPauseRect.centerY(), ic, paused > 0 ? TEXT_DIM : 0xFF5C6066);
+        resetIcon(c, timerResetRect.centerX(), timerResetRect.centerY(), ic, TEXT_DIM);
+
+        float by = y + tool + pad;
+        while (timerRows.size() < shown) timerRows.add(new RectF());
+        if (shown == 0) {
+            text.setTypeface(narrow);
+            text.setTextSize(11.5f * dp);
+            text.setTextAlign(Paint.Align.LEFT);
+            shadowed(c, all.isEmpty() ? "No timers yet: add them in the menu" : "No timers ticked in the menu", x + 6 * dp,
+                    by + 19 * dp, TEXT_DIM, 255);
+            return;
+        }
+        boolean blinkOn = (SystemClock.uptimeMillis() / 400) % 2 == 0;
+        for (int i = 0; i < shown; i++) {
+            ShaderFxTimers.Timer t = list.get(i);
+            float ry = by + i * (rh + gap);
+            RectF row = timerRows.get(i);
+            row.set(x + pad, ry, x + pw - pad, ry + rh);
+            float bl = row.left, br = row.right - rh;  // the bar; the reset square after it
+            long total = t.seconds * 1000L, left = t.msLeft(now);
+            float frac = total > 0 ? clamp((float) left / total, 0f, 1f) : 0f;
+            int nameCol = TEXT, timeCol = TEXT;
+            String time = ShaderFxTimers.clock(left, true);
+
+            fill.setShader(null);
+            fill.setColor(BAR_BG);
+            c.drawRect(bl, ry, br, ry + rh, fill);
+            switch (t.state) {
+                case ShaderFxTimers.RUNNING:
+                    fill.setShader(new LinearGradient(0, ry, 0, ry + rh, shade(t.color, 1.12f), shade(t.color, 0.72f),
+                            Shader.TileMode.CLAMP));
+                    c.drawRect(bl, ry, bl + (br - bl) * frac, ry + rh, fill);
+                    fill.setShader(null);
+                    playIcon(c, bl + 12 * dp, ry + rh / 2, 5.5f * dp, TEXT);
+                    break;
+                case ShaderFxTimers.PAUSED:
+                    fill.setColor(shade(t.color, 0.5f));
+                    c.drawRect(bl, ry, bl + (br - bl) * frac, ry + rh, fill);
+                    nameCol = timeCol = TIMER_PAUSED;
+                    pauseIcon(c, bl + 12 * dp, ry + rh / 2, 5.5f * dp, TIMER_PAUSED);
+                    break;
+                case ShaderFxTimers.DONE:
+                    fill.setColor(TIMER_DONE);
+                    c.drawRect(bl, ry, br, ry + rh, fill);
+                    timeCol = TIMER_READY;
+                    time = "READY";
+                    checkIcon(c, bl + 12 * dp, ry + rh / 2, 5.5f * dp, TEXT);
+                    break;
+                default:
+                    fill.setColor(TIMER_IDLE);
+                    c.drawRect(bl, ry, br, ry + rh, fill);
+                    nameCol = timeCol = TEXT_DIM;
+                    playIcon(c, bl + 12 * dp, ry + rh / 2, 5.5f * dp, TEXT_DIM);
+                    break;
+            }
+            // time at the right, the name in what's left (cut short if it doesn't fit)
+            text.setTypeface(narrowBold);
+            text.setTextSize(15 * dp);
+            text.setTextAlign(Paint.Align.RIGHT);
+            float timeW = text.measureText(time);
+            outlined(c, time, br - 6 * dp, ry + rh / 2 + 5.5f * dp, timeCol, 255);
+            text.setTextSize(13 * dp);
+            text.setTextAlign(Paint.Align.LEFT);
+            float room = br - 6 * dp - timeW - 8 * dp - (bl + 24 * dp);
+            String name = t.name;
+            int fit = text.breakText(name, true, Math.max(0, room), null);
+            if (fit < name.length()) name = name.substring(0, Math.max(0, fit - 1)) + "…";
+            outlined(c, name, bl + 24 * dp, ry + rh / 2 + 4.5f * dp, nameCol, 255);
+            // reset square
+            fill.setColor(0x66000000);
+            c.drawRect(br, ry, row.right, ry + rh, fill);
+            stroke.setColor(0x99000000);
+            stroke.setStrokeWidth(1);
+            c.drawLine(br, ry, br, ry + rh, stroke);
+            resetIcon(c, br + rh / 2, ry + rh / 2, 6 * dp, TEXT_DIM);
+            if (t.state == ShaderFxTimers.DONE && blinkOn) {  // done: the row blinks red
+                stroke.setColor(AGGRO_RED);
+                stroke.setStrokeWidth(2.5f * dp);
+                c.drawRect(row.left + 1.25f * dp, ry + 1.25f * dp, row.right - 1.25f * dp, ry + rh - 1.25f * dp, stroke);
+            }
+        }
+    }
+
+    private void playIcon(Canvas c, float cx, float cy, float r, int color) {
+        fill.setShader(null);
+        fill.setColor(color);
+        android.graphics.Path p = new android.graphics.Path();
+        p.moveTo(cx - r * 0.7f, cy - r);
+        p.lineTo(cx + r, cy);
+        p.lineTo(cx - r * 0.7f, cy + r);
+        p.close();
+        c.drawPath(p, fill);
+    }
+
+    private void pauseIcon(Canvas c, float cx, float cy, float r, int color) {
+        fill.setShader(null);
+        fill.setColor(color);
+        c.drawRect(cx - r * 0.8f, cy - r, cx - r * 0.25f, cy + r, fill);
+        c.drawRect(cx + r * 0.25f, cy - r, cx + r * 0.8f, cy + r, fill);
+    }
+
+    private void checkIcon(Canvas c, float cx, float cy, float r, int color) {
+        stroke.setColor(color);
+        stroke.setStrokeWidth(2f * dp);
+        stroke.setStrokeCap(Paint.Cap.ROUND);
+        c.drawLine(cx - r, cy, cx - r * 0.3f, cy + r * 0.7f, stroke);
+        c.drawLine(cx - r * 0.3f, cy + r * 0.7f, cx + r, cy - r * 0.8f, stroke);
+        stroke.setStrokeCap(Paint.Cap.BUTT);
+    }
+
+    // a circular arrow (reset)
+    private void resetIcon(Canvas c, float cx, float cy, float r, int color) {
+        stroke.setColor(color);
+        stroke.setStrokeWidth(1.7f * dp);
+        rect.set(cx - r, cy - r, cx + r, cy + r);
+        c.drawArc(rect, -60, 290, false, stroke);
+        // arrow head where the arc starts, pointing back along it
+        double a = Math.toRadians(-60);
+        float px = cx + (float) (r * Math.cos(a)), py = cy + (float) (r * Math.sin(a));
+        float dx = (float) Math.sin(a), dy = (float) -Math.cos(a);  // the direction it points
+        float hs = 3.2f * dp;
+        android.graphics.Path p = new android.graphics.Path();
+        p.moveTo(px + dx * hs, py + dy * hs);
+        p.lineTo(px - dy * hs * 0.8f, py + dx * hs * 0.8f);
+        p.lineTo(px + dy * hs * 0.8f, py - dx * hs * 0.8f);
+        p.close();
+        fill.setShader(null);
+        fill.setColor(color);
+        c.drawPath(p, fill);
+    }
+
     // Meter: drag it; tap its toolbar to switch current fight / overall; tap the x to reset.
     // Party frames: drag by the small "Party" header only (the frames themselves pass touches on).
     // Everything else goes to the game.
@@ -828,7 +1095,11 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
         if (!inWorld) return false;
         switch (e.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
-                if (meterOn && meterRect.contains(e.getX(), e.getY())) {
+                if (timerOn && timerRect.contains(e.getX(), e.getY())) {
+                    dragging = 4;
+                    startX = timerX;
+                    startY = timerY;
+                } else if (meterOn && meterRect.contains(e.getX(), e.getY())) {
                     dragging = 1;
                     startX = meterX;
                     startY = meterY;
@@ -851,7 +1122,9 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
                 if (Math.abs(dx) + Math.abs(dy) > 10 * density) moved = true;
                 if (moved && dragging != 3) {
                     float nx = clamp(startX + dx / getWidth(), 0f, 0.95f), ny = clamp(startY + dy / getHeight(), 0f, 0.95f);
-                    if (dragging == 1) { meterX = nx; meterY = ny; } else { partyX = nx; partyY = ny; }
+                    if (dragging == 1) { meterX = nx; meterY = ny; }
+                    else if (dragging == 4) { timerX = nx; timerY = ny; }
+                    else { partyX = nx; partyY = ny; }
                     invalidate();
                 }
                 return true;
@@ -862,6 +1135,14 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
                 if (which == 3) {
                     if (!moved && tapMember != null) ShaderFxNative.addonSelectMember(tapMember.id);
                     tapMember = null;
+                } else if (which == 4) {
+                    if (moved) {
+                        ShaderFxFiles.setConfig("addon_timer_x", ShaderFxFiles.formatFloat(timerX));
+                        ShaderFxFiles.setConfig("addon_timer_y", ShaderFxFiles.formatFloat(timerY));
+                    } else {
+                        timerTap(e.getX(), e.getY());
+                    }
+                    invalidate();
                 } else if (moved) {
                     String p = which == 1 ? "addon_meter_" : "addon_party_";
                     ShaderFxFiles.setConfig(p + "x", ShaderFxFiles.formatFloat(which == 1 ? meterX : partyX));
@@ -878,6 +1159,27 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
                 return true;
             default:
                 return dragging != 0;
+        }
+    }
+
+    private void timerTap(float x, float y) {
+        long now = System.currentTimeMillis();
+        if (timerResetRect.contains(x, y)) {
+            ShaderFxTimers.resetAll();
+            return;
+        }
+        if (timerPauseRect.contains(x, y)) {
+            ShaderFxTimers.pauseAll(now);
+            return;
+        }
+        int n = Math.min(timerShown, Math.min(timerRows.size(), timerIndex.size()));
+        for (int i = 0; i < n; i++) {
+            RectF row = timerRows.get(i);
+            if (!row.contains(x, y)) continue;
+            int t = timerIndex.get(i);
+            if (x >= row.right - row.height()) ShaderFxTimers.reset(t);
+            else ShaderFxTimers.toggle(t, now);
+            return;
         }
     }
 

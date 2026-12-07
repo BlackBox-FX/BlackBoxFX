@@ -300,6 +300,8 @@ void loadConfig() {
         else if (key == "addon_party_mine") c.addonPartyMine = parseBool(v);
         else if (key == "addon_hide_game_party") c.addonHideGameParty = parseBool(v);
         else if (key == "addon_raid") c.addonRaid = parseBool(v);
+        else if (key == "addon_aggro") c.addonAggro = parseBool(v);
+        else if (key == "addon_timer") c.addonTimer = parseBool(v);
         else if (key == "addon_meter_mode") c.addonMeterHeal = (v == "healing");
         else if (key == "world_zoom_out") c.worldZoomOut = std::max(1.0f, std::min(2.0f, f));
         else if (key == "addon_raid_range") c.addonRaidRange = std::max(20.0f, std::min(150.0f, f));

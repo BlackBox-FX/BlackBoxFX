@@ -1103,8 +1103,11 @@ void resolveNames(void *g) {
     }
 }
 
+void aggroDamage(void *rep);
+
 void my_TakeDamage(void *self, void *rep, bool b, const void *m) {
     recordDamage(rep);
+    aggroDamage(rep);
     orig_TakeDamage(self, rep, b, m);
 }
 
@@ -1129,6 +1132,303 @@ void hookDamage() {
         LOGI("addons: damage hook %s.TakeDamage %s", h.cls, ok ? "ok" : "FAILED");
         if (ok) done = code;
     }
+}
+
+// ---- aggro (threat on the party / raid frames) --------------------------------------------------
+// Who each monster is attacking comes from the server's own AttackState messages (opcode 16004:
+// start/stop, attacker mob?, attacker id, defender mob?, defender id), read as they arrive through
+// NetworkManager.HandleMessage. Those are sent for every fight in the zone, so this is exact.
+// How close others are to taking it is an estimate: each player's damage on each monster x the level
+// factor, corrected every time the server announces a switch (the new target must have passed
+// 1.1 x the old one). If the server sends its real threat list (private opcode 31003: monster name,
+// then name / threat / flags rows), those numbers are used instead while they're fresh.
+// The game still gets every message untouched: this only reads.
+size_t gNbData = 0x10, gNbBitLen = 0x18, gNbReadPos = 0x1c;  // Lidgren NetBuffer, looked up by name
+
+void resolveNetBuffer(void *buffer) {
+    static bool done = false;
+    if (done || !buffer) return;
+    done = true;
+    for (void *k = gA.object_get_class(buffer); k; k = gA.class_get_parent(k)) {
+        void *it = nullptr;
+        while (void *f = gA.class_get_fields(k, &it)) {
+            if (gA.field_get_flags(f) & kFieldStatic) continue;
+            std::string n = gA.field_get_name(f);
+            if (n == "m_data") gNbData = gA.field_get_offset(f);
+            else if (n == "m_bitLength") gNbBitLen = gA.field_get_offset(f);
+            else if (n == "m_readPosition") gNbReadPos = gA.field_get_offset(f);
+        }
+    }
+}
+
+// a read-only cursor over the unread part of a message
+struct MsgReader {
+    const uint8_t *b = nullptr;
+    size_t p = 0, end = 0;
+    bool ok = false;
+    explicit MsgReader(void *buffer) {
+        if (!buffer) return;
+        resolveNetBuffer(buffer);
+        void *data = at<void *>(buffer, gNbData);
+        int bitLen = at<int32_t>(buffer, gNbBitLen), pos = at<int32_t>(buffer, gNbReadPos);
+        if (!data || bitLen <= 0 || pos < 0 || pos > bitLen || pos % 8 || bitLen > (1 << 24)) return;
+        uint64_t arrLen = at<uint64_t>(data, 0x18);
+        b = reinterpret_cast<const uint8_t *>(data) + 0x20;
+        p = (size_t) pos / 8;
+        end = std::min((size_t) (bitLen + 7) / 8, (size_t) arrLen);
+        ok = p < end;
+    }
+    int byte() {
+        if (p >= end) { ok = false; return 0; }
+        return b[p++];
+    }
+    uint32_t varu() {
+        uint32_t v = 0;
+        for (int shift = 0; shift < 35; shift += 7) {
+            int x = byte();
+            if (!ok) return 0;
+            v |= (uint32_t) (x & 0x7f) << shift;
+            if (!(x & 0x80)) return v;
+        }
+        ok = false;
+        return 0;
+    }
+    int32_t vari() { uint32_t v = varu(); return (int32_t) ((v >> 1) ^ (uint32_t) -(int32_t) (v & 1)); }
+    std::string str() {
+        uint32_t n = varu();
+        if (!ok || n > 512 || p + n > end) { ok = false; return ""; }
+        std::string s(reinterpret_cast<const char *>(b + p), n);
+        p += n;
+        return s;
+    }
+};
+
+struct MobAggro {
+    int target = -1;                 // player id it's attacking (server-announced), -1 none
+    std::map<int, double> threat;    // player id -> estimated threat
+    double touched = 0;              // last hit / announcement involving it
+    int lostFrom = -1;               // who it just stopped attacking (a switch if a start follows soon)
+    double lostAt = 0;
+};
+std::mutex gAggroLock;
+std::map<int, MobAggro> gAggro;          // monster server id -> state
+std::map<int, int> gMobLevels, gPlayerLevels;
+struct RealRow { std::string name; int threat; bool target, you; };
+std::vector<RealRow> gRealRows;          // the server's threat list (31003), if it sends one
+std::string gRealMob;                    // ... and the monster it's for (by name)
+double gRealAt = 0;
+int gSwitches = 0, gSwitchPredicted = 0, gSwitchWarned = 0;
+double gAccuracyWritten = 0;
+int gAccuracyLast = -1;
+
+double aggroFactor(int playerLvl, int mobLvl) {
+    if (playerLvl <= 0 || mobLvl <= 0) return 1.0;
+    if (playerLvl - mobLvl > 50) return 0.1;
+    if (mobLvl - playerLvl > 10) return 1.0 + (mobLvl - playerLvl - 10) * 0.2;
+    return 1.0;
+}
+
+// a monster's target switched from -> to: was it foreseen? then make the estimate agree with it
+void aggroSwitch(MobAggro &m, int from, int to) {
+    double a = m.threat[from], b = m.threat[to];
+    gSwitches++;
+    if (b > 1.1 * a) gSwitchPredicted++;
+    if (b >= 0.9 * 1.1 * a) gSwitchWarned++;
+    if (b <= 1.1 * a) m.threat[to] = 1.1 * a + 1;
+}
+
+void aggroAttackState(MsgReader &r) {
+    bool start = r.byte() != 0, attackerMob = r.byte() != 0;
+    int attacker = r.vari();
+    bool defenderMob = r.byte() != 0;
+    int defender = r.vari();
+    if (!r.ok || !attackerMob || defenderMob) return;  // only monsters attacking players
+    double now = nowSec();
+    std::lock_guard<std::mutex> l(gAggroLock);
+    MobAggro &m = gAggro[attacker];
+    m.touched = now;
+    if (start) {
+        if (defender < 0) return;
+        if (m.lostFrom >= 0 && m.lostFrom != defender && now - m.lostAt < 2.0) aggroSwitch(m, m.lostFrom, defender);
+        m.lostFrom = -1;
+        m.target = defender;
+        if (m.threat[defender] < 1) m.threat[defender] = 1;  // noticed: on its list
+    } else if (m.target == defender || defender < 0) {
+        if (m.target >= 0) { m.lostFrom = m.target; m.lostAt = now; }
+        m.target = -1;
+    }
+}
+
+void aggroThreatList(MsgReader &r) {
+    std::vector<RealRow> rows;
+    std::string mob;
+    if (r.byte() == 1) {
+        mob = r.str();
+        int n = r.vari();
+        for (int i = 0; i < n && i < 20 && r.ok; i++) {
+            RealRow row;
+            row.name = r.str();
+            row.threat = r.vari();
+            int fl = r.byte();
+            row.target = (fl & 1) != 0;
+            row.you = (fl & 2) != 0;
+            rows.push_back(row);
+        }
+    }
+    if (!r.ok) return;
+    std::lock_guard<std::mutex> l(gAggroLock);
+    gRealRows.swap(rows);
+    gRealMob = mob;
+    gRealAt = nowSec();
+}
+
+void (*orig_HandleMessage)(void *, void *, const void *) = nullptr;
+void my_HandleMessage(void *self, void *msg, const void *m) {
+    if (config().addonAggro) {
+        MsgReader r(msg);
+        if (r.ok) {
+            int env = r.byte();
+            if (env == 1) for (int i = 0; i < 4; i++) r.byte();  // session id
+            uint32_t op = (env == 0 || env == 1) ? r.varu() : 0;
+            if (r.ok && op == 16004) aggroAttackState(r);
+            else if (r.ok && op == 31003) aggroThreatList(r);
+        }
+    }
+    orig_HandleMessage(self, msg, m);
+}
+
+// a player's damage on a monster (from the hooked CCharacter.TakeDamage report)
+void aggroDamage(void *rep) {
+    if (!rep || !config().addonAggro || !gAd.rDamage) return;
+    if (at<bool>(rep, gAd.rCasterMob) || !at<bool>(rep, gAd.rTargetMob)) return;
+    int dmg = at<int32_t>(rep, gAd.rDamage);
+    if (dmg <= 0) return;
+    int player = at<int32_t>(rep, gAd.rCaster), mob = at<int32_t>(rep, gAd.rTarget);
+    std::lock_guard<std::mutex> l(gAggroLock);
+    auto pl = gPlayerLevels.find(player);
+    auto ml = gMobLevels.find(mob);
+    MobAggro &m = gAggro[mob];
+    m.threat[player] += dmg * aggroFactor(pl == gPlayerLevels.end() ? 0 : pl->second, ml == gMobLevels.end() ? 0 : ml->second);
+    m.touched = nowSec();
+}
+
+void hookAggro() {
+    void *k = findClass("NetworkManager");
+    const void *mt = k ? findMethod(k, "HandleMessage", 1) : nullptr;
+    void *code = mt ? *reinterpret_cast<void *const *>(mt) : nullptr;
+    bool ok = code && hookFunction(code, (void *) my_HandleMessage, (void **) &orig_HandleMessage, "HandleMessage");
+    LOGI("addons: aggro hook NetworkManager.HandleMessage %s", ok ? "ok" : "FAILED");
+}
+
+// Per player: 3 = a monster is on them, 2 = on them but someone is within 10% of taking it,
+// 1 = not on them but within 10% of pulling it, 0 = nothing; plus how many monsters are on them.
+struct AggroState { int state = 0, count = 0; };
+
+std::map<int, AggroState> aggroStates(void *g) {
+    double now = nowSec();
+    // levels for the level factor: monsters and players nearby
+    std::map<int, int> mobLv, plLv;
+    if (void *list = gAd.gMobs ? at<void *>(g, gAd.gMobs) : nullptr)
+        for (int i = 0, n = listCount(list); i < n && i < 1000; i++)
+            if (void *e = listItem(list, i)) mobLv[at<int32_t>(e, gAd.nId)] = at<int32_t>(e, gAd.nLevel);
+    if (void *pcs = gAd.gPcs ? at<void *>(g, gAd.gPcs) : nullptr)
+        for (int i = 0, n = listCount(pcs); i < n && i < 1000; i++)
+            if (void *pc = listItem(pcs, i))
+                if (gAd.pId && gAd.pLevel) plLv[at<int32_t>(pc, gAd.pId)] = at<int32_t>(pc, gAd.pLevel);
+    std::map<int, AggroState> out;
+    std::lock_guard<std::mutex> l(gAggroLock);
+    gMobLevels.swap(mobLv);
+    for (auto &kv : plLv) gPlayerLevels[kv.first] = kv.second;
+    for (auto it = gAggro.begin(); it != gAggro.end();) {
+        MobAggro &m = it->second;
+        if (now - m.touched > 90 && m.target < 0) { it = gAggro.erase(it); continue; }  // fight over
+        if (m.target >= 0) {
+            double h = std::max(1.0, m.threat[m.target]), top = 0;
+            for (auto &t : m.threat) {
+                if (t.first == m.target) continue;
+                top = std::max(top, t.second);
+                if (t.second >= 0.9 * 1.1 * h) out[t.first].state = std::max(out[t.first].state, 1);
+            }
+            AggroState &s = out[m.target];
+            s.state = std::max(s.state, top >= 0.9 * 1.1 * h ? 2 : 3);
+            s.count++;
+        }
+        ++it;
+    }
+    // accuracy log: how many announced switches the estimate saw coming
+    if (config().debugFiles && gSwitches != gAccuracyLast && now - gAccuracyWritten > 30) {
+        gAccuracyWritten = now;
+        gAccuracyLast = gSwitches;
+        char b[256];
+        snprintf(b, sizeof(b), "target switches seen %d\npredicted (new target past 1.1x) %d (%.0f%%)\n"
+                               "warned (yellow or better first) %d (%.0f%%)\n", gSwitches, gSwitchPredicted,
+                 gSwitches ? 100.0 * gSwitchPredicted / gSwitches : 0.0, gSwitchWarned,
+                 gSwitches ? 100.0 * gSwitchWarned / gSwitches : 0.0);
+        writeFile(path("aggro_accuracy.txt"), b);
+    }
+    return out;
+}
+
+// the server's real list, by name, while fresh: name -> state
+std::map<std::string, int> aggroRealByName() {
+    std::map<std::string, int> out;
+    std::lock_guard<std::mutex> l(gAggroLock);
+    if (gRealRows.empty() || nowSec() - gRealAt > 1.5) return out;
+    double h = 0;
+    for (auto &r : gRealRows) if (r.target) h = std::max(1, r.threat);
+    if (h <= 0) return out;
+    double top = 0;
+    for (auto &r : gRealRows) if (!r.target) top = std::max(top, (double) r.threat);
+    for (auto &r : gRealRows) {
+        if (r.target) out[r.name] = top >= 0.9 * 1.1 * h ? 2 : 3;
+        else if (r.threat >= 0.9 * 1.1 * h) out[r.name] = 1;
+    }
+    return out;
+}
+
+// One monster, seen from you (for its nameplate): 3 it's on you, 2 on you but someone is close to
+// taking it, 1 on someone else but you're close to pulling it, 4 on someone else, 0 not fighting.
+int aggroForMe(int mobId, const std::string &mobName, int myId) {
+    std::lock_guard<std::mutex> l(gAggroLock);
+    if (!gRealRows.empty() && nowSec() - gRealAt < 1.5 && mobName == gRealMob) {  // the server's own numbers
+        double h = 0, mine = 0, other = 0;
+        bool onMe = false;
+        for (auto &r : gRealRows) {
+            if (r.target) { h = std::max(1, r.threat); onMe = r.you; }
+            if (r.you) mine = r.threat;
+            else if (!r.target) other = std::max(other, (double) r.threat);
+        }
+        if (h > 0) {
+            if (onMe) return other >= 0.9 * 1.1 * h ? 2 : 3;
+            return mine >= 0.9 * 1.1 * h ? 1 : 4;
+        }
+    }
+    auto it = gAggro.find(mobId);
+    if (it == gAggro.end() || it->second.target < 0) return 0;
+    MobAggro &m = it->second;
+    double h = std::max(1.0, m.threat[m.target]);
+    if (m.target == myId) {
+        double top = 0;
+        for (auto &t : m.threat) if (t.first != myId) top = std::max(top, t.second);
+        return top >= 0.9 * 1.1 * h ? 2 : 3;
+    }
+    auto mine = m.threat.find(myId);
+    return (mine != m.threat.end() && mine->second >= 0.9 * 1.1 * h) ? 1 : 4;
+}
+
+// "T|state|count" after a party / raid frame's "R" line
+void appendAggro(std::string &out, const std::map<int, AggroState> &st, const std::map<std::string, int> &real, int id,
+                 const std::string &name) {
+    AggroState s;
+    auto it = st.find(id);
+    if (it != st.end()) s = it->second;
+    auto rn = real.find(name);
+    if (rn != real.end() && rn->second < 3) s.state = std::max(s.state == 3 ? 2 : s.state, rn->second);
+    else if (rn != real.end()) s.state = std::max(s.state, 3);
+    if (!s.state && !s.count) return;
+    char b[32];
+    snprintf(b, sizeof(b), "T|%d|%d\n", s.state, s.count);
+    out += b;
 }
 
 // ---- snapshot ---------------------------------------------------------------------------------
@@ -1258,6 +1558,12 @@ void buildPlates(void *g) {
     float maxD = config().addonPlateDistance.load();
     // your target: your character's own m_characterTarget (CGame._currentTarget as a fallback)
     void *player = gAd.gPlayer ? at<void *>(g, gAd.gPlayer) : nullptr;
+    int myId = -1;  // for the aggro colours: your character's server id
+    if (config().addonAggro && player) {
+        void *myData = gAd.cData ? at<void *>(player, gAd.cData) : nullptr;
+        if (myData && gAd.dServerId) myId = (int) at<uint32_t>(myData, gAd.dServerId);
+        aggroStates(g);  // keeps the fight list and levels current, even with no party frames
+    }
     void *target = (player && gAd.cTarget) ? at<void *>(player, gAd.cTarget) : nullptr;
     if (!target && gAd.gTarget) target = at<void *>(g, gAd.gTarget);
     void *targetBasic = (target && gAd.npcBasic) ? at<void *>(target, gAd.npcBasic) : nullptr;
@@ -1405,6 +1711,13 @@ void buildPlates(void *g) {
                      (int) (e == targetBasic || (built && built == target)), name.c_str());  // mobs: no class
             (void) opinion;
             out += buf;
+            if (enemy && config().addonAggro) {  // "Q|state": is this monster on you?
+                int st = aggroForMe(gAd.nId ? at<int32_t>(e, gAd.nId) : -1, name, myId);
+                if (st) {
+                    snprintf(buf, sizeof(buf), "Q|%d\n", st);
+                    out += buf;
+                }
+            }
             if (enemy) appendEffects(e, built);
         }
     }
@@ -1491,6 +1804,15 @@ void buildParty(void *g) {
     void *party = gAd.gParty ? at<void *>(g, gAd.gParty) : nullptr;
     int members = listCount(party);
     char buf[320];
+    std::map<int, AggroState> aggro;
+    std::map<std::string, int> aggroReal;
+    if (config().addonAggro) {
+        aggro = aggroStates(g);
+        aggroReal = aggroRealByName();
+    }
+    auto addAggro = [&](int id, const std::string &name) {
+        if (config().addonAggro) appendAggro(out, aggro, aggroReal, id, name);
+    };
     if (pl && (members > 0 || config().addonPartySolo)) {  // you first
         void *det = (myData && gAd.dDetails) ? at<void *>(myData, gAd.dDetails) : nullptr;
         int hp = det && gAd.hHealth ? at<int32_t>(det, gAd.hHealth) : 0, mhp = det && gAd.hMaxHealth ? at<int32_t>(det, gAd.hMaxHealth) : 0;
@@ -1500,6 +1822,7 @@ void buildParty(void *g) {
                  mhp > 0 ? std::min(1.0f, (float) hp / mhp) : -1.0f, men > 0 ? std::min(1.0f, (float) en / men) : -1.0f,
                  gAd.cCombat ? (int) at<bool>(pl, gAd.cCombat) : 0, myName.c_str());
         out += buf;
+        addAggro((int) myId, myName);
         if (gAd.cEffects) appendPlayerEffects(at<void *>(pl, gAd.cEffects), pl, out, 'B');
     }
     float me[3] = {0, 0, 0};
@@ -1559,6 +1882,7 @@ void buildParty(void *g) {
                      gAd.pLevel ? at<int32_t>(pc, gAd.pLevel) : 0, hp, (int) (d2 <= range * range),
                      gAd.pCombat ? (int) at<bool>(pc, gAd.pCombat) : 0, gAd.pId ? at<int32_t>(pc, gAd.pId) : -1, name.c_str());
             out += buf;
+            addAggro(gAd.pId ? at<int32_t>(pc, gAd.pId) : -1, name);
             if (gAd.pEffects) appendPlayerEffects(at<void *>(pc, gAd.pEffects), pc, out, 'B');
         }
         std::lock_guard<std::mutex> l(gSnapLock);
@@ -1584,6 +1908,7 @@ void buildParty(void *g) {
                  classTypeName(gAd.pClass ? at<int32_t>(m, gAd.pClass) : -1).c_str(), gAd.sLevel ? at<int32_t>(m, gAd.sLevel) : 0,
                  hp, (int) inRange, (pc && gAd.pCombat) ? (int) at<bool>(pc, gAd.pCombat) : 0, id, name.c_str());
         out += buf;
+        addAggro(id, name);
         if (pc && gAd.pEffects) appendPlayerEffects(at<void *>(pc, gAd.pEffects), pc, out, 'B');
     }
     std::lock_guard<std::mutex> l(gSnapLock);
@@ -2184,7 +2509,7 @@ void addonsOnMainThread() {
     void *g = staticObj(fGInst);
     if ((!config().addonNameplates || !config().addonHideGameNames) && !gHiddenLabels.empty())
         restoreGameLabels(g, {});  // plates (or hiding) turned off: the game's names come back
-    if (!config().addonNameplates && !config().addonMeter && !config().addonParty) return;
+    if (!config().addonNameplates && !config().addonMeter && !config().addonParty && !config().addonTimer) return;
     lookAddons();
     void *pl = (g && gAd.gPlayer) ? at<void *>(g, gAd.gPlayer) : nullptr;
     gAddonInWorld = pl != nullptr;
@@ -2276,6 +2601,7 @@ void *worldThread(void *) {
     if (!config().worldTweaks) LOGI("world: world_tweaks=0, draw limits left alone");
     resolve();
     hookDamage();
+    hookAggro();
     gReadyForTicks = true;
     void *ctrl = findClass("CController");
     const void *upd = ctrl ? findMethod(ctrl, "Update", 0) : nullptr;

@@ -97,6 +97,8 @@ struct Config {
     std::atomic<float> worldZoomOut{1.6667f};  // camera max zoom-out x this (game 4.2 -> 7)
     std::atomic<bool> addonRaid{false};        // raid mode: every player around you, as a grid
     std::atomic<float> addonRaidRange{60.0f};  // metres
+    std::atomic<bool> addonAggro{true};        // threat colours on the party / raid frames
+    std::atomic<bool> addonTimer{false};       // the timers panel (drawn in Java; needs to know you're in the world)
 
     std::atomic<bool> thermalGuard{false};  // heat guard removed (always off)
     std::atomic<float> thermalLimit{43.0f};

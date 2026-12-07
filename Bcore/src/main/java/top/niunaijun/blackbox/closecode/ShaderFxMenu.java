@@ -57,7 +57,7 @@ final class ShaderFxMenu {
     private static final long WRITE_INTERVAL_MS = 150;
 
     // pages
-    private static final int GRAPHICS = 0, ADDONS = 1, PLATES = 2, METER = 3, PARTY = 4, EFFECTS = 5;
+    private static final int GRAPHICS = 0, ADDONS = 1, PLATES = 2, METER = 3, PARTY = 4, EFFECTS = 5, TIMER = 6;
 
     private static Dialog sDialog;
     private static int sPage = GRAPHICS;
@@ -139,7 +139,14 @@ final class ShaderFxMenu {
         if (sub) {
             TextView back = text("‹", 26, TEXT);
             back.setPadding(0, 0, dp(10), dp(2));
-            back.setOnClickListener(v -> go(sPage == EFFECTS ? sEffectsBack : ADDONS));
+            back.setOnClickListener(v -> {
+                if (sPage == TIMER && sTimerEdit != NOT_EDITING) {  // the timer form: back to the list
+                    sTimerEdit = NOT_EDITING;
+                    rebuild();
+                } else {
+                    go(sPage == EFFECTS ? sEffectsBack : ADDONS);
+                }
+            });
             header.addView(back);
         }
         TextView title = text(sub ? pageTitle(sPage) : "BlackBox FX", sub ? 18 : 20, TEXT);
@@ -165,6 +172,7 @@ final class ShaderFxMenu {
             case PLATES: buildPlatesPage(body); break;
             case METER: buildMeterPage(body); break;
             case PARTY: buildPartyPage(body); break;
+            case TIMER: buildTimerPage(body); break;
             default: buildGraphicsPage(body); break;
         }
         ScrollView scroll = new ScrollView(activity);
@@ -179,6 +187,7 @@ final class ShaderFxMenu {
             case PLATES: return "Nameplates";
             case METER: return "Damage meter";
             case PARTY: return "Party frames";
+            case TIMER: return "Timers";
             case EFFECTS: return sEffectsBack == PARTY ? "Party frame effects" : "Nameplate effects";
             default: return "";
         }
@@ -323,7 +332,7 @@ final class ShaderFxMenu {
                 "addon_nameplates", cfg, PLATES);
         addonRow(list, "Damage meter", "Damage and DPS of you and the players around you", "addon_meter", cfg, METER);
         addonRow(list, "Party frames", "Your party's health, HoTs and debuffs, for healing", "addon_party", cfg, PARTY);
-        note(list, "Each addon's size is in its settings (the gear).");
+        addonRow(list, "Timers", "Your own countdowns: tap to start, pause and reset", "addon_timer", cfg, TIMER, false);
     }
 
     // "Size  1.00x": this addon's own size; the old shared size is where it starts
@@ -334,6 +343,11 @@ final class ShaderFxMenu {
     }
 
     private void addonRow(LinearLayout list, String name, String desc, String key, Map<String, String> cfg, int page) {
+        addonRow(list, name, desc, key, cfg, page, true);
+    }
+
+    private void addonRow(LinearLayout list, String name, String desc, String key, Map<String, String> cfg, int page,
+                          boolean defaultOn) {
         LinearLayout r = row(list);
         LinearLayout texts = new LinearLayout(activity);
         texts.setOrientation(LinearLayout.VERTICAL);
@@ -350,7 +364,7 @@ final class ShaderFxMenu {
         glp.leftMargin = dp(10);
         glp.rightMargin = dp(8);
         r.addView(gear, glp);
-        r.addView(switchView(!"0".equals(cfg.get(key)), on -> {  // on by default
+        r.addView(switchView(defaultOn ? !"0".equals(cfg.get(key)) : "1".equals(cfg.get(key)), on -> {
             ShaderFxFiles.setConfig(key, on ? "1" : "0");
             ShaderFxNative.reload();
         }));
@@ -367,6 +381,16 @@ final class ShaderFxMenu {
         slider(c, "Distance", 10f, 90f, parse(cfg.get("addon_plate_distance"), 40f), 0, " m", false,
                 v -> ShaderFxFiles.setConfig("addon_plate_distance", String.valueOf(Math.round(v))));
         sizeSlider(c, "addon_plates_scale", cfg);
+        LinearLayout ag = card(root, "Aggro");
+        toggle(ag, "Colour enemies by aggro", "Red: it's on you. Yellow: you're about to pull it. Blue: it's on someone else",
+                !"0".equals(cfg.get("addon_aggro_plates")), on -> {
+                    if (on) ShaderFxFiles.setConfig("addon_aggro", "1");
+                    setLive("addon_aggro_plates", on);
+                });
+        toggle(ag, "Early warnings", "Yellow is worked out from damage; red and blue are always exact",
+                !"0".equals(cfg.get("addon_aggro_warn")), on -> setLive("addon_aggro_warn", on));
+        toggle(ag, "I'm the tank", "Blue: you hold it. Yellow: slipping. Red: someone else has it",
+                "1".equals(cfg.get("addon_aggro_tank")), on -> setLive("addon_aggro_tank", on));
         LinearLayout e = card(root, "Effects");
         toggle(e, "Only my spells on players", "Hide other players' buffs and HoTs", "1".equals(cfg.get("addon_plates_mine")),
                 on -> setLive("addon_plates_mine", on));
@@ -419,10 +443,258 @@ final class ShaderFxMenu {
                 on -> setLive("addon_raid_effects", on));
         toggle(raid, "Only my spells", "Same as for the party frames", "1".equals(cfg.get("addon_party_mine")),
                 on -> setLive("addon_party_mine", on));
+        LinearLayout ag = card(root, "Aggro");
+        toggle(ag, "Show who has aggro", "A blinking red box over every player a monster is attacking",
+                "1".equals(cfg.get("addon_aggro_party")), on -> {
+                    if (on) ShaderFxFiles.setConfig("addon_aggro", "1");
+                    setLive("addon_aggro_party", on);
+                });
+        toggle(ag, "Monster count", "How many are on that player, when more than one",
+                !"0".equals(cfg.get("addon_aggro_count")), on -> setLive("addon_aggro_count", on));
         LinearLayout e = card(root, "Effects");
         toggle(e, "Only my spells", "Hide effects other players put on", "1".equals(cfg.get("addon_party_mine")),
                 on -> setLive("addon_party_mine", on));
         effectsLink(e, "party", PARTY);
+    }
+
+    // ---- Timers ------------------------------------------------------------------------------------
+    // The list (tap one to change it, + to add), then the panel's settings. Adding / changing opens a
+    // form in place of the list: name, time with big steppers and quick picks, colour, repeat.
+    private static final int NOT_EDITING = -2;
+    private static int sTimerEdit = NOT_EDITING;  // -1 a new one, else the timer being changed
+
+    private void buildTimerPage(LinearLayout root) {
+        if (sTimerEdit != NOT_EDITING) {
+            buildTimerForm(root);
+            return;
+        }
+        Map<String, String> cfg = ShaderFxFiles.readConfig();
+        List<ShaderFxTimers.Timer> timers = ShaderFxTimers.all();
+        LinearLayout list = card(root, "Your timers");
+        for (int i = 0; i < timers.size(); i++) {
+            ShaderFxTimers.Timer t = timers.get(i);
+            final int index = i;
+            LinearLayout r = row(list);
+            // on the panel or not: a big box, and the whole left end of the row is the button
+            r.setPadding(0, 0, 0, 0);
+            LinearLayout zone = new LinearLayout(activity);
+            zone.setGravity(Gravity.CENTER);
+            TextView box = text("", 22, ON_ACCENT);
+            box.setGravity(Gravity.CENTER);
+            box.setTypeface(Typeface.DEFAULT_BOLD);
+            final boolean[] on = {t.shown};
+            Runnable paint = () -> {
+                GradientDrawable d = new GradientDrawable();
+                d.setCornerRadius(dp(8));
+                d.setColor(on[0] ? ACCENT : 0x00000000);
+                d.setStroke(dp(2.5f), on[0] ? ACCENT : DIM);
+                box.setBackground(d);
+                box.setText(on[0] ? "✓" : "");
+            };
+            paint.run();
+            zone.addView(box, new LinearLayout.LayoutParams(dp(34), dp(34)));
+            zone.setOnClickListener(v -> {
+                on[0] = !on[0];
+                paint.run();
+                ShaderFxTimers.setShown(index, on[0]);
+            });
+            r.addView(zone, new LinearLayout.LayoutParams(dp(64), dp(64)));
+            View dot = new View(activity);
+            dot.setBackground(rounded(t.color, 6));
+            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dp(12), dp(12));
+            dlp.rightMargin = dp(12);
+            r.addView(dot, dlp);
+            LinearLayout texts = new LinearLayout(activity);
+            texts.setOrientation(LinearLayout.VERTICAL);
+            texts.addView(text(t.name, 15, TEXT));
+            texts.addView(text(ShaderFxTimers.clock(t.seconds * 1000L, false) + (t.repeat ? "  ·  repeats" : ""), 12, DIM));
+            r.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+            if (i > 0) {  // move up in the list
+                TextView up = text("▲", 14, DIM);
+                up.setPadding(dp(12), dp(6), dp(12), dp(6));
+                up.setOnClickListener(v -> {
+                    ShaderFxTimers.move(index, -1);
+                    rebuild();
+                });
+                r.addView(up);
+            }
+            TextView edit = text("Edit", 14, ACCENT);
+            edit.setPadding(dp(10), dp(6), dp(4), dp(6));
+            r.addView(edit);
+            r.setOnClickListener(v -> {
+                sTimerEdit = index;
+                rebuild();
+            });
+            edit.setOnClickListener(v -> {
+                sTimerEdit = index;
+                rebuild();
+            });
+        }
+        if (timers.isEmpty()) note(list, "No timers yet.");
+        button(list, "+  Add a timer", v -> {
+            sTimerEdit = -1;
+            rebuild();
+        });
+
+        LinearLayout c = card(root, "Panel");
+        sizeSlider(c, "addon_timer_scale", cfg);
+        button(c, "Move it back to the start position", v -> {
+            ShaderFxFiles.setConfig("addon_timer_x", "0.7");
+            ShaderFxFiles.setConfig("addon_timer_y", "0.2");
+        });
+    }
+
+    private void buildTimerForm(LinearLayout root) {
+        List<ShaderFxTimers.Timer> timers = ShaderFxTimers.all();
+        boolean isNew = sTimerEdit < 0 || sTimerEdit >= timers.size();
+        ShaderFxTimers.Timer t = isNew ? null : timers.get(sTimerEdit);
+        final int[] secs = {t != null ? t.seconds : 300};
+        final int[] color = {t != null ? t.color : ShaderFxTimers.COLORS[timers.size() % ShaderFxTimers.COLORS.length]};
+        final boolean[] repeat = {t != null && t.repeat};
+
+        LinearLayout c = card(root, isNew ? "New timer" : "Change timer");
+        LinearLayout nr = row(c);
+        nr.setOrientation(LinearLayout.VERTICAL);
+        nr.setGravity(Gravity.START);
+        nr.addView(text("Name", 15, TEXT));
+        EditText name = new EditText(activity);
+        name.setSingleLine(true);
+        name.setText(t != null ? t.name : "Timer " + (timers.size() + 1));
+        name.setSelectAllOnFocus(true);
+        name.setTextColor(TEXT);
+        name.setHintTextColor(DIM);
+        name.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        name.setBackground(rounded(CHIP, 10));
+        name.setPadding(dp(12), dp(10), dp(12), dp(10));
+        nr.addView(name, matchWrap(dp(8), 0));
+
+        // time: hours / minutes / seconds, each with big up and down buttons
+        LinearLayout tr = row(c);
+        tr.setOrientation(LinearLayout.VERTICAL);
+        tr.setGravity(Gravity.START);
+        tr.addView(text("Time", 15, TEXT));
+        LinearLayout steppers = new LinearLayout(activity);
+        steppers.setGravity(Gravity.CENTER);
+        TextView[] vals = new TextView[3];
+        Runnable show = () -> {
+            vals[0].setText(String.valueOf(secs[0] / 3600));
+            vals[1].setText(String.format(Locale.ROOT, "%02d", (secs[0] / 60) % 60));
+            vals[2].setText(String.format(Locale.ROOT, "%02d", secs[0] % 60));
+        };
+        String[] units = {"hours", "min", "sec"};
+        int[] step = {3600, 60, 1};
+        for (int k = 0; k < 3; k++) {
+            final int unit = k;
+            LinearLayout col = new LinearLayout(activity);
+            col.setOrientation(LinearLayout.VERTICAL);
+            col.setGravity(Gravity.CENTER_HORIZONTAL);
+            TextView up = stepButton("▲");
+            vals[k] = text("0", 28, TEXT);
+            vals[k].setTypeface(Typeface.DEFAULT_BOLD);
+            vals[k].setGravity(Gravity.CENTER);
+            TextView down = stepButton("▼");
+            up.setOnClickListener(v -> {
+                int h = secs[0] / 3600, m = (secs[0] / 60) % 60, s = secs[0] % 60;
+                if (unit == 0) h = (h + 1) % 24; else if (unit == 1) m = (m + 1) % 60; else s = (s + 5) / 5 * 5 % 60;
+                secs[0] = Math.max(1, h * 3600 + m * 60 + s);
+                show.run();
+            });
+            down.setOnClickListener(v -> {
+                int h = secs[0] / 3600, m = (secs[0] / 60) % 60, s = secs[0] % 60;
+                if (unit == 0) h = (h + 23) % 24; else if (unit == 1) m = (m + 59) % 60; else s = ((s + 4) / 5 * 5 + 55) % 60;
+                secs[0] = Math.max(1, h * 3600 + m * 60 + s);
+                show.run();
+            });
+            col.addView(up, new LinearLayout.LayoutParams(dp(64), dp(40)));
+            col.addView(vals[k], new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            col.addView(down, new LinearLayout.LayoutParams(dp(64), dp(40)));
+            col.addView(text(units[k], 11, DIM));
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+            steppers.addView(col, clp);
+        }
+        show.run();
+        tr.addView(steppers, matchWrap(dp(8), 0));
+        // quick picks
+        LinearLayout quick = new LinearLayout(activity);
+        String[] qn = {"30s", "1m", "2m", "5m", "10m", "15m", "30m", "1h"};
+        int[] qs = {30, 60, 120, 300, 600, 900, 1800, 3600};
+        for (int k = 0; k < qn.length; k++) {
+            final int v = qs[k];
+            TextView q = chip(qn[k], false);
+            q.setOnClickListener(x -> {
+                secs[0] = v;
+                show.run();
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.rightMargin = dp(6);
+            quick.addView(q, lp);
+        }
+        HorizontalScrollView hs = new HorizontalScrollView(activity);
+        hs.setHorizontalScrollBarEnabled(false);
+        hs.addView(quick);
+        tr.addView(hs, matchWrap(dp(10), 0));
+
+        // colour
+        LinearLayout cr = row(c);
+        cr.setOrientation(LinearLayout.VERTICAL);
+        cr.setGravity(Gravity.START);
+        cr.addView(text("Colour", 15, TEXT));
+        LinearLayout swatches = new LinearLayout(activity);
+        List<View> sw = new ArrayList<>();
+        for (int col : ShaderFxTimers.COLORS) {
+            View s = new View(activity);
+            s.setBackground(swatch(col, col == color[0]));
+            s.setOnClickListener(v -> {
+                color[0] = col;
+                for (int k = 0; k < sw.size(); k++) sw.get(k).setBackground(swatch(ShaderFxTimers.COLORS[k], sw.get(k) == v));
+            });
+            sw.add(s);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(36), dp(36));
+            lp.rightMargin = dp(10);
+            swatches.addView(s, lp);
+        }
+        cr.addView(swatches, matchWrap(dp(8), 0));
+
+        toggle(c, "Repeat", null, repeat[0], on -> repeat[0] = on);
+
+        LinearLayout b = card(root, null);
+        button(b, isNew ? "Add" : "Save", v -> {
+            ShaderFxTimers.put(isNew ? -1 : sTimerEdit, name.getText().toString(), secs[0], color[0], repeat[0]);
+            sTimerEdit = NOT_EDITING;
+            rebuild();
+        });
+        if (!isNew) {
+            LinearLayout r = row(b);
+            TextView del = text("Delete this timer", 15, 0xFFFF6B5E);
+            r.addView(del, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            r.setOnClickListener(v -> {
+                ShaderFxTimers.remove(sTimerEdit);
+                sTimerEdit = NOT_EDITING;
+                rebuild();
+            });
+        }
+        LinearLayout r = row(b);
+        r.addView(text("Cancel", 15, DIM));
+        r.setOnClickListener(v -> {
+            sTimerEdit = NOT_EDITING;
+            rebuild();
+        });
+    }
+
+    private TextView stepButton(String s) {
+        TextView t = text(s, 18, TEXT);
+        t.setGravity(Gravity.CENTER);
+        t.setBackground(rounded(CHIP, 10));
+        return t;
+    }
+
+    private GradientDrawable swatch(int color, boolean selected) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(color);
+        d.setCornerRadius(dp(18));
+        if (selected) d.setStroke(dp(3), TEXT);
+        return d;
     }
 
     private void setLive(String key, boolean on) {
