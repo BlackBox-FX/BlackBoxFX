@@ -183,6 +183,27 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
         setFocusable(false);
     }
 
+    // For the Performance page: processor time used here since the page last asked (UI thread only)
+    static boolean sMeasure;
+    private static final int PERF_PLATES = 0, PERF_METER = 1, PERF_PARTY = 2, PERF_TIMER = 3, PERF_SHARED = 4;
+    private static final long[] sPerf = new long[5];
+
+    static double[] takePerf() {  // milliseconds, in the order above
+        double[] ms = new double[sPerf.length];
+        for (int i = 0; i < ms.length; i++) {
+            ms[i] = sPerf[i] / 1e6;
+            sPerf[i] = 0;
+        }
+        return ms;
+    }
+
+    private static long spent(int part, long since) {
+        if (!sMeasure) return 0;
+        long now = android.os.Debug.threadCpuTimeNanos();
+        sPerf[part] += now - since;
+        return now;
+    }
+
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
@@ -201,6 +222,7 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
     public void doFrame(long frameTimeNanos) {
         if (!running) return;
         Choreographer.getInstance().postFrameCallback(this);
+        long began = sMeasure ? android.os.Debug.threadCpuTimeNanos() : 0;
         long now = SystemClock.uptimeMillis();
         if (now >= nextConfigRead) {
             nextConfigRead = now + 1000;
@@ -227,6 +249,7 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
         }
         parse(frame);
         invalidate();
+        spent(PERF_SHARED, began);
     }
 
     private void readConfig() {
@@ -397,6 +420,7 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
     @Override
     protected void onDraw(Canvas canvas) {
         int w = getWidth(), h = getHeight();
+        long t = sMeasure ? android.os.Debug.threadCpuTimeNanos() : 0;
         if (platesOn) {
             dp = platesDp;
             // far ones first so near plates draw on top; the target last of all
@@ -404,19 +428,23 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
             boolean anyTarget = false;
             for (Plate p : plates) anyTarget |= p.target;
             for (Plate p : plates) drawPlate(canvas, p, w, h, anyTarget && meInCombat && !p.target);
+            t = spent(PERF_PLATES, t);
         }
         if (meterOn && inWorld) {
             dp = meterDp;
             drawMeter(canvas, w, h);
+            t = spent(PERF_METER, t);
         }
         if (partyOn && inWorld && !party.isEmpty()) {
             dp = raid ? raidDp : partyDp;
             if (raid) drawRaid(canvas, w, h);
             else drawParty(canvas, w, h);
+            t = spent(PERF_PARTY, t);
         }
         if (timerOn && inWorld) {
             dp = timerDp;
             drawTimers(canvas, w, h);
+            spent(PERF_TIMER, t);
         }
     }
 

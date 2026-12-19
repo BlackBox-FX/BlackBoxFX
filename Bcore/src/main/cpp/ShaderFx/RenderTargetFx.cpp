@@ -132,11 +132,26 @@ void my_glTexImage2D(GLenum target, GLint level, GLint internal, GLsizei w, GLsi
     }
 }
 
+std::atomic<unsigned> gTargetGeneration{1};
+void (*orig_glDeleteFramebuffers)(GLsizei, const GLuint *) = nullptr;
+void (*orig_glRenderbufferStorageMultisample)(GLenum, GLsizei, GLenum, GLsizei, GLsizei) = nullptr;
+
+void my_glDeleteFramebuffers(GLsizei n, const GLuint *fbos) {
+    gTargetGeneration++;
+    orig_glDeleteFramebuffers(n, fbos);
+}
+
+void my_glRenderbufferStorageMultisample(GLenum target, GLsizei samples, GLenum internal, GLsizei w, GLsizei h) {
+    gTargetGeneration++;
+    orig_glRenderbufferStorageMultisample(target, samples, internal, w, h);
+}
+
 void my_glRenderbufferStorage(GLenum target, GLenum internal, GLsizei w, GLsizei h) {
     if (internal == GL_RGB565 && want32Bit() && active() && screenSized(w, h)) {
         internal = GL_RGB8;
         if (gLogs++ < 8) LOGI("scene renderbuffer %dx%d: RGB565 -> RGB8", w, h);
     }
+    gTargetGeneration++;
     orig_glRenderbufferStorage(target, internal, w, h);
 }
 
@@ -213,6 +228,7 @@ void verifyOrRevert(GLenum target, const char *step) {
 }
 
 void my_glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level) {
+    gTargetGeneration++;
     if (textureReplaceActive() && textarget == GL_TEXTURE_2D) {
         if (attachment == GL_COLOR_ATTACHMENT0) texReplaceOnAttach(boundFbo(target), texture, 0, 0);
         else texReplaceMaterialize(texture);
@@ -261,6 +277,7 @@ void my_glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarge
 }
 
 void my_glFramebufferRenderbuffer(GLenum target, GLenum attachment, GLenum rbTarget, GLuint rb) {
+    gTargetGeneration++;
     orig_glFramebufferRenderbuffer(target, attachment, rbTarget, rb);
     if (!isDepthOrStencil(attachment) || rb == 0 || !active()) return;
     bool msaaFbo;
@@ -305,6 +322,12 @@ unsigned textureStorageGeneration() {
     return orig_glTexStorage2D && orig_glTexImage2D ? gStorageGeneration.load() : 0;
 }
 
+unsigned renderTargetGeneration() {
+    const bool seen = textureStorageGeneration() && orig_glRenderbufferStorage && orig_glFramebufferTexture2D &&
+                      orig_glFramebufferRenderbuffer && orig_glDeleteFramebuffers;
+    return seen ? gStorageGeneration.load() + gTargetGeneration.load() : 0;  // both only go up
+}
+
 void *rtOrigTexStorage2D() { return (void *) orig_glTexStorage2D; }
 void *rtOrigTexImage2D() { return (void *) orig_glTexImage2D; }
 
@@ -326,6 +349,9 @@ void installRenderTargetHooks() {
     if (gRtEnabled && config().msaa > 1) {
         hookAll("glFramebufferRenderbuffer", (void *) my_glFramebufferRenderbuffer,
                 (void **) &orig_glFramebufferRenderbuffer, spare);
+        hookAll("glRenderbufferStorageMultisample", (void *) my_glRenderbufferStorageMultisample,
+                (void **) &orig_glRenderbufferStorageMultisample, spare);
+        hookAll("glDeleteFramebuffers", (void *) my_glDeleteFramebuffers, (void **) &orig_glDeleteFramebuffers, spare);
     }
 }
 

@@ -236,8 +236,19 @@ void captureDepthBeforeClear(int fbo, int sceneDraws);
 bool renderHooksBusy();
 // The buffer bound to GL_PIXEL_UNPACK_BUFFER. Tracked, because BlueStacks logs an error for every query.
 int unpackBufferBinding();
+// Blending and the on/off switches as the game last set them on this thread (tracked; the driver is asked only
+// when they aren't known).
+struct GameState {
+    enum { kBlend, kDepth, kScissor, kStencil, kCull, kAlphaToCoverage, kSampleCoverage, kRasterDiscard, kCaps };
+    bool on[kCaps];
+    int blendSrcRgb, blendDstRgb, blendSrcA, blendDstA, blendEqRgb, blendEqA;
+};
+GameState gameState();
 // Goes up whenever a 2D texture gets new storage. Always 0 when that can't be seen (hooks off).
 unsigned textureStorageGeneration();
+// Goes up whenever a render target may have got other contents: new storage, another attachment, a deleted
+// framebuffer. Always 0 when that can't be seen (hooks off).
+unsigned renderTargetGeneration();
 
 // Freeze recorder (FreezeLog.cpp)
 enum FreezeKind { kFreezeEffects, kFreezeTextures, kFreezeMips, kFreezeLimits, kFreezeAddons, kFreezeKinds };
@@ -256,5 +267,25 @@ struct FreezeTimer {
     ~FreezeTimer() { freezeAdd(kind, nowSec() - start); }
 };
 void setRenderHooksBusy(bool busy);
+
+// Performance page (Perf.cpp): what each addon and graphics setting costs, measured while the page is open.
+enum PerfPart { kPerfLook, kPerfEdges, kPerfTaa, kPerfBloom, kPerfDepth, kPerfFog, kPerfParticles, kPerfTextures, kPerfWorld,
+                kPerfPlates, kPerfMeter, kPerfParty, kPerfTimer, kPerfAggro, kPerfShared, kPerfParts };
+extern std::atomic<bool> gPerfOn;
+enum PerfKind { kPerfCpu, kPerfDrawing, kPerfGpu };  // plain work, work on the drawing thread, work for the GPU too
+struct PerfScope {  // this thread works on `part` until the end of the block
+    bool on = false, gpu = false, beforeDrawing = false;
+    int before = -1, beforeGpu = -1;
+    explicit PerfScope(int part, PerfKind kind = kPerfCpu) { if (gPerfOn.load(std::memory_order_relaxed)) enter(part, kind); }
+    ~PerfScope() { if (on) leave(); }
+    PerfScope(const PerfScope &) = delete;
+    void enter(int part, PerfKind kind);
+    void leave();
+};
+bool perfTimesThisParticle();      // a particle draw: true if this one is picked for measuring its GPU time
+constexpr int kPerfRepeats = 8;    // ... by drawing it this often, without a trace on the picture
+void perfGameTick();
+void perfFrameEnd();
+std::string perfSnapshot();
 
 }

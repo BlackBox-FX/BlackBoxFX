@@ -85,7 +85,7 @@ struct DrawState {
     enum { kBlend = 1, kDepth = 2, kWrites = 4, kFunc = 8, kEquation = 16, kAll = 31 };
     unsigned known = 0;
     bool blend = false, depth = false, writes = true;
-    GLint src = 0, dst = 0, sa = 0, da = 0, eq = 0;
+    GLint src = 0, dst = 0, sa = 0, da = 0, eq = 0, eqA = 0;
     void query() {
         blend = glIsEnabled(GL_BLEND);
         depth = glIsEnabled(GL_DEPTH_TEST);
@@ -97,18 +97,36 @@ struct DrawState {
         glGetIntegerv(GL_BLEND_SRC_ALPHA, &sa);
         glGetIntegerv(GL_BLEND_DST_ALPHA, &da);
         glGetIntegerv(GL_BLEND_EQUATION_RGB, &eq);
+        glGetIntegerv(GL_BLEND_EQUATION_ALPHA, &eqA);
         known = kAll;
     }
     bool same(const DrawState &o) const {
         return blend == o.blend && depth == o.depth && writes == o.writes && src == o.src && dst == o.dst &&
-               sa == o.sa && da == o.da && eq == o.eq;
+               sa == o.sa && da == o.da && eq == o.eq && eqA == o.eqA;
     }
 };
 thread_local DrawState tState;
 
+constexpr GLenum kCapNames[GameState::kCaps] = {GL_BLEND, GL_DEPTH_TEST, GL_SCISSOR_TEST, GL_STENCIL_TEST, GL_CULL_FACE,
+                                                 GL_SAMPLE_ALPHA_TO_COVERAGE, GL_SAMPLE_COVERAGE, GL_RASTERIZER_DISCARD};
+constexpr unsigned kAllCaps = (1u << GameState::kCaps) - 1;
+thread_local unsigned tCaps = 0, tCapsKnown = 0;  // a bit for each of kCapNames
+
 void noteCap(GLenum cap, bool on) {
-    if (cap == GL_BLEND) { tState.blend = on; tState.known |= DrawState::kBlend; }
-    else if (cap == GL_DEPTH_TEST) { tState.depth = on; tState.known |= DrawState::kDepth; }
+    int i = 0;
+    switch (cap) {
+        case GL_BLEND: tState.blend = on; tState.known |= DrawState::kBlend; break;
+        case GL_DEPTH_TEST: tState.depth = on; tState.known |= DrawState::kDepth; i = 1; break;
+        case GL_SCISSOR_TEST: i = 2; break;
+        case GL_STENCIL_TEST: i = 3; break;
+        case GL_CULL_FACE: i = 4; break;
+        case GL_SAMPLE_ALPHA_TO_COVERAGE: i = 5; break;
+        case GL_SAMPLE_COVERAGE: i = 6; break;
+        case GL_RASTERIZER_DISCARD: i = 7; break;
+        default: return;
+    }
+    tCapsKnown |= 1u << i;
+    tCaps = on ? tCaps | 1u << i : tCaps & ~(1u << i);
 }
 void my_glEnable(GLenum cap) { noteCap(cap, true); orig_glEnable(cap); }
 void my_glDisable(GLenum cap) { noteCap(cap, false); orig_glDisable(cap); }
@@ -126,9 +144,9 @@ void my_glBlendFuncSeparate(GLenum s, GLenum d, GLenum sa, GLenum da) {
     noteFunc(s, d, sa, da);
     orig_glBlendFuncSeparate(s, d, sa, da);
 }
-void noteEquation(GLenum rgb) { tState.eq = (GLint) rgb; tState.known |= DrawState::kEquation; }
-void my_glBlendEquation(GLenum e) { noteEquation(e); orig_glBlendEquation(e); }
-void my_glBlendEquationSeparate(GLenum rgb, GLenum a) { noteEquation(rgb); orig_glBlendEquationSeparate(rgb, a); }
+void noteEquation(GLenum rgb, GLenum a) { tState.eq = (GLint) rgb; tState.eqA = (GLint) a; tState.known |= DrawState::kEquation; }
+void my_glBlendEquation(GLenum e) { noteEquation(e, e); orig_glBlendEquation(e); }
+void my_glBlendEquationSeparate(GLenum rgb, GLenum a) { noteEquation(rgb, a); orig_glBlendEquationSeparate(rgb, a); }
 // Per-target versions: ask the driver again at the next particle draw.
 void my_glBlendFuncSeparatei(GLuint i, GLenum s, GLenum d, GLenum sa, GLenum da) {
     tState.known &= ~DrawState::kFunc;
@@ -590,6 +608,7 @@ template<class Draw> void drawParticle(DrawKind kind, GLenum mode, Draw draw) {
         if(used[2]<0 && std::isfinite(used[2]) && std::isfinite(used[3])) memcpy(fog,used,sizeof fog);
     }
     if(!mark) draw();
+    PerfScope perf(kPerfParticles,kPerfDrawing);
     orig_glUseProgram(p.pass);
     glUniformMatrix4fv(p.modelOut,1,GL_FALSE,p.m);glUniformMatrix4fv(p.vpOut,1,GL_FALSE,p.v);
     glUniform4fv(p.stOut,1,p.stIn);
@@ -605,6 +624,17 @@ template<class Draw> void drawParticle(DrawKind kind, GLenum mode, Draw draw) {
                       look==LinkedParticle::kSoft ? GL_ONE_MINUS_DST_COLOR : GL_ONE;
     glBlendFuncSeparate(from,mark?GL_ONE_MINUS_SRC_ALPHA:GL_ONE,GL_ZERO,GL_ONE);
     draw();
+    if(perfTimesThisParticle()) {  // the Performance page: the same work again, adding nothing to the picture
+        GLfloat keep[4];
+        glGetFloatv(GL_BLEND_COLOR,keep);
+        glBlendColor(0,0,0,0);
+        glBlendFuncSeparate(GL_CONSTANT_COLOR,GL_ONE,GL_ZERO,GL_ONE);
+        {
+            PerfScope timed(kPerfParticles,kPerfGpu);
+            for(int i=0;i<kPerfRepeats;++i) draw();
+        }
+        glBlendColor(keep[0],keep[1],keep[2],keep[3]);
+    }
     glBlendFuncSeparate(was.src,was.dst,was.sa,was.da);
     orig_glUseProgram(p.program);
     ++particleApplied;
@@ -736,6 +766,44 @@ int unpackBufferBinding() {
     tUnpackContext = context;
     tUnpackBuffer = buffer;
     return buffer;
+}
+
+GameState gameState() {
+    static thread_local EGLContext context = EGL_NO_CONTEXT;
+    static thread_local unsigned uses = 0;
+    const EGLContext now = eglGetCurrentContext();
+    if (now != context) {
+        context = now;
+        tState.known = 0;
+        tCapsKnown = 0;
+    }
+    constexpr unsigned kBlending = DrawState::kFunc | DrawState::kEquation;
+    const bool hooked = orig_glEnable && orig_glDisable && orig_glBlendFuncSeparate && orig_glBlendEquationSeparate;
+    const bool known = hooked && !tAskDriver && tCapsKnown == kAllCaps && (tState.known & kBlending) == kBlending;
+    const bool check = known && (++uses & 511) == 0;  // now and then, compare with the driver
+    if (!known || check) {
+        const DrawState had = tState;
+        const unsigned hadCaps = tCaps;
+        tState.query();
+        tCaps = 0;
+        for (int i = 0; i < GameState::kCaps; i++)
+            if (glIsEnabled(kCapNames[i])) tCaps |= 1u << i;
+        tCapsKnown = kAllCaps;
+        if (check && (hadCaps != tCaps || had.src != tState.src || had.dst != tState.dst || had.sa != tState.sa ||
+                      had.da != tState.da || had.eq != tState.eq || had.eqA != tState.eqA)) {
+            tAskDriver = true;
+            LOGW("effects: tracked state differs from the driver (switches %x, really %x), asking it from now on", hadCaps, tCaps);
+        }
+    }
+    GameState s{};
+    for (int i = 0; i < GameState::kCaps; i++) s.on[i] = tCaps >> i & 1;
+    s.blendSrcRgb = tState.src;
+    s.blendDstRgb = tState.dst;
+    s.blendSrcA = tState.sa;
+    s.blendDstA = tState.da;
+    s.blendEqRgb = tState.eq;
+    s.blendEqA = tState.eqA;
+    return s;
 }
 
 ClipPlanes projectionForDepth(int fbo) {

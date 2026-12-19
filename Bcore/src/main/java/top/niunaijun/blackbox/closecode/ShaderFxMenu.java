@@ -61,7 +61,7 @@ final class ShaderFxMenu {
     private static final int TEXT = 0xFFFFFFFF;
     private static final int DIM = 0xFFB8BCC2;
     private static final int WINDOW = 0xE63E3C42, TOOLBAR = 0xF21E1E22, PANEL = 0xF01D1D1D, BUTTON = 0xFF2E2E33;
-    private static final int GRAPHICS_COLOR = 0xFF3FC7EB, ADDONS_COLOR = 0xFFFF7C0A;
+    private static final int GRAPHICS_COLOR = 0xFF3FC7EB, ADDONS_COLOR = 0xFFFF7C0A, PERFORMANCE_COLOR = 0xFFA335EE;
     private static final int CHIP = 0xFF282428;  // rounded(): a text field
     private static final long WRITE_INTERVAL_MS = 150;
 
@@ -70,9 +70,9 @@ final class ShaderFxMenu {
 
     // pages
     private static final int GENERAL = 0, PARTICLES = 1, IMAGE = 2, WORLD = 3, TUNING = 4, TEXTURES = 5,
-            PLATES = 6, METER = 7, PARTY = 8, TIMER = 9, EFFECTS = 10;
+            PLATES = 6, METER = 7, PARTY = 8, TIMER = 9, PERFORMANCE = 10, EFFECTS = 11;
     private static final String[] PAGES = {"General", "Particles", "Image", "World", "Fine tuning", "Textures",
-            "Nameplates", "Damage meter", "Party frames", "Timers"};
+            "Nameplates", "Damage meter", "Party frames", "Timers", "Performance"};
 
     private static Dialog sDialog;
     private static int sPage = GENERAL;
@@ -83,6 +83,7 @@ final class ShaderFxMenu {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private Dialog dialog;
     private TextView statsView, particleStatus;
+    private PerformancePage performance;             // while that page is shown
     private long lastWrite;
     private LinearLayout content;
     private ScrollView scroll;
@@ -112,6 +113,7 @@ final class ShaderFxMenu {
         dialog.setCanceledOnTouchOutside(false);
         dialog.setOnDismissListener(d -> {
             handler.removeCallbacksAndMessages(null);
+            closePerformance();
             if (sDialog == d) sDialog = null;
         });
         // the open window has the keyboard, so F9 / F10 arrive here and not at the game
@@ -219,6 +221,7 @@ final class ShaderFxMenu {
             categories[i] = c;
             LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(30));
             rlp.bottomMargin = dp(1);
+            if (i == PERFORMANCE) rlp.topMargin = dp(9);
             list.addView(c, rlp);
         }
         ScrollView side = new ScrollView(activity);
@@ -271,11 +274,12 @@ final class ShaderFxMenu {
         final int y = scroll != null && shownPage == sPage ? scroll.getScrollY() : 0;
         shownPage = sPage;
         particleStatus = null;
+        closePerformance();
         scroll = null;
         content.removeAllViews();
         int marked = sPage == EFFECTS ? sEffectsBack : sPage;
         for (int i = 0; i < categories.length; i++) {
-            int color = i < PLATES ? GRAPHICS_COLOR : ADDONS_COLOR;
+            int color = colorOf(i);
             categories[i].setTypeface(i == marked ? LABEL : NARROW);
             categories[i].setBackground(new MeterRow(color, i == marked ? 1 : 0));
         }
@@ -320,6 +324,7 @@ final class ShaderFxMenu {
             case METER: buildMeterPage(body); break;
             case PARTY: buildPartyPage(body); break;
             case TIMER: buildTimerPage(body); break;
+            case PERFORMANCE: performance = new PerformancePage(body); break;
             default: buildGeneralPage(body); break;
         }
         ScrollView s = new ScrollView(activity);
@@ -345,7 +350,7 @@ final class ShaderFxMenu {
     private void buildGeneralPage(LinearLayout root) {
         Map<String, String> cfg = ShaderFxFiles.readConfig();
         LinearLayout fx = card(root, "Effects");
-        toggle(fx, "Enable effects", "Everything on the Graphics pages. F10 does the same", ShaderFxNative.isEnabled(),
+        toggle(fx, "Enable effects", null, ShaderFxNative.isEnabled(),
                 on -> setLive("enabled", on));
         List<String> presets = new ArrayList<>(Arrays.asList(ShaderFxNative.presets().split("\n")));
         presets.remove("");
@@ -451,7 +456,6 @@ final class ShaderFxMenu {
         String preset = preset(ShaderFxFiles.readConfig());
         String name = "enhanced".equals(preset) ? "Enhanced" : preset;
         LinearLayout tune = card(root, "Preset: " + name);
-        note(tune, "Applied when you let go of a slider.");
         for (ShaderFxFiles.Param p : ShaderFxFiles.readParams(preset)) {
             float[] range = range(p.name, p.value);
             // each change compiles the preset's shader again, so not while dragging
@@ -1218,6 +1222,7 @@ final class ShaderFxMenu {
         if (dialog == null || !dialog.isShowing()) return;
         handler.postDelayed(this::updateStats, 1000);
         updateFpsLabel();
+        if (performance != null) performance.update();
     }
 
     private void updateFpsLabel() {
@@ -1233,6 +1238,185 @@ final class ShaderFxMenu {
         statsView.setText(String.format(Locale.ROOT, "\u00b7  %.0f fps", parse(s.length > 0 ? s[0] : null, 0)));
     }
 
+    // ---- Performance --------------------------------------------------------------------------------
+    private void closePerformance() {
+        if (performance != null) performance.close();
+        performance = null;
+    }
+
+    private static final class Cost {
+        String id, name;
+        double cpu, gpu;    // busy milliseconds in a second; below 0: not measured
+    }
+
+    // Bars like the damage meter's, for everything that's switched on. Updated in place every second.
+    private final class PerformancePage {
+        private final CostBars cpu = new CostBars(), gpu = new CostBars();
+        private final TextView gpuNote;
+        private final Map<String, Cost> shown = new java.util.HashMap<>();
+        private long last = System.nanoTime();
+        // how long the GPU takes over the addons' own layer: Android 12 and up tell
+        private Window.OnFrameMetricsAvailableListener metrics;
+        private long overlayNs;
+        private int overlayFrames, metricsSeen;
+
+        PerformancePage(LinearLayout root) {
+            card(root, "Processor (CPU)").addView(cpu);
+            LinearLayout g = card(root, "Graphics card (GPU)");
+            g.addView(gpu);
+            gpuNote = note(g, "");
+            setShown((View) gpuNote.getParent(), false);
+            note(card(root, null), "100% is one processor core, or the graphics card, busy all the time. View distance, crowds, "
+                    + "MSAA and texture filtering also make the game itself draw more. That part can't be told apart from the game.");
+            ShaderFxAddons.takePerf();
+            ShaderFxAddons.sMeasure = true;
+            if (android.os.Build.VERSION.SDK_INT >= 31) {
+                metrics = (w, m, dropped) -> {
+                    long ns = m.getMetric(android.view.FrameMetrics.GPU_DURATION);
+                    if (metricsSeen++ == 0) android.util.Log.i("ShaderFx", "performance page: addons' GPU time from Android: " + ns);
+                    if (ns <= 0 || ns > 1000000000L) return;
+                    overlayNs += ns;
+                    overlayFrames++;
+                };
+                activity.getWindow().addOnFrameMetricsAvailableListener(metrics, handler);
+            }
+            update();
+        }
+
+        void close() {
+            ShaderFxAddons.sMeasure = false;
+            if (metrics != null) activity.getWindow().removeOnFrameMetricsAvailableListener(metrics);
+            metrics = null;
+        }
+
+        void update() {
+            String[] lines = ShaderFxNative.performance().split("\n");
+            double[] drawn = ShaderFxAddons.takePerf();
+            long now = System.nanoTime();
+            double seconds = (now - last) / 1e9;
+            last = now;
+            double overlay = overlayFrames > 0 && seconds > 0 ? overlayNs / 1e6 / seconds : -1;
+            overlayNs = 0;
+            overlayFrames = 0;
+            String[] head = lines[0].split("\\|");
+            if (head.length < 4 || seconds < 0.4) return;  // the first second is still being measured
+            double fps = Math.max(1, Double.parseDouble(head[0]));
+            List<Cost> costs = new ArrayList<>();
+            boolean addons = false;
+            for (int i = 1; i < lines.length; i++) {
+                String[] f = lines[i].split("\\|");
+                if (f.length < 4) continue;
+                Cost c = new Cost();
+                c.id = f[0];
+                c.name = f[1];
+                c.cpu = Double.parseDouble(f[2]);
+                c.gpu = Double.parseDouble(f[3]);
+                int own = Arrays.asList("plates", "meter", "party", "timer", "shared").indexOf(c.id);
+                if (own >= 0) {  // what the overlay spent on drawing it
+                    c.cpu += drawn[own] / seconds;
+                    addons = true;
+                }
+                costs.add(c);
+            }
+            if (addons && overlay >= 0) {
+                Cost c = new Cost();
+                c.id = "overlay";
+                c.name = "All addons together";
+                c.cpu = -1;
+                c.gpu = overlay;
+                costs.add(c);
+            }
+            for (Cost c : costs) {  // steadier to read
+                Cost old = shown.get(c.id);
+                if (old == null) continue;
+                if (c.cpu >= 0 && old.cpu >= 0) c.cpu = (c.cpu + old.cpu) / 2;
+                if (old.gpu >= 0) c.gpu = c.gpu < 0 ? old.gpu : (c.gpu + old.gpu) / 2;
+            }
+            shown.clear();
+            for (Cost c : costs) shown.put(c.id, c);
+            cpu.show(costs, false, fps);
+            gpu.show(costs, true, fps);
+            gpuNote.setText("The game's own share can't be read here"
+                    + (addons && !shown.containsKey("overlay") ? ", and neither can the addons'." : "."));
+            setShown((View) gpuNote.getParent(), true);
+        }
+    }
+
+    private final class CostBars extends View {
+        private final Paint fill = new Paint(), ink = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final GradientDrawable back = flat(0xFF141416), bar = shaded(PERFORMANCE_COLOR);
+        private final List<String> names = new ArrayList<>(), values = new ArrayList<>();
+        private final List<Double> parts = new ArrayList<>();
+
+        CostBars() {
+            super(activity);
+            ink.setTextSize(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 13, getResources().getDisplayMetrics()));
+        }
+
+        void show(List<Cost> costs, boolean gpu, double fps) {
+            int before = names.size();
+            names.clear();
+            values.clear();
+            parts.clear();
+            List<Cost> ours = new ArrayList<>();
+            double total = 0;
+            for (Cost c : costs) {
+                double ms = gpu ? c.gpu : c.cpu;
+                if (ms < 0) continue;
+                if (c.id.startsWith("game")) {
+                    add(c.name, ms, fps);
+                } else {
+                    ours.add(c);
+                    total += ms;
+                }
+            }
+            if (!ours.isEmpty()) add("All of BlackBox FX", total, fps);
+            java.util.Collections.sort(ours, (a, b) -> gpu ? Double.compare(b.gpu, a.gpu) : Double.compare(b.cpu, a.cpu));
+            for (Cost c : ours) add(c.name, gpu ? c.gpu : c.cpu, fps);
+            if (names.size() != before) requestLayout();
+            invalidate();
+        }
+
+        private void add(String name, double ms, double fps) {
+            names.add(name);
+            parts.add(Math.min(1, ms / 1000));
+            values.add(String.format(Locale.ROOT, ms < 10 ? "%.3f ms   %.2f%%" : "%.2f ms   %.1f%%", ms / fps, Math.min(100, ms / 10)));
+        }
+
+        @Override
+        protected void onMeasure(int w, int h) {
+            setMeasuredDimension(MeasureSpec.getSize(w), Math.max(1, names.size()) * dp(25));
+        }
+
+        @Override
+        protected void onDraw(Canvas c) {
+            int w = getWidth(), row = dp(24);
+            float base = row / 2f + ink.getTextSize() * 0.36f;
+            if (names.isEmpty()) {
+                ink.setTypeface(NARROW);
+                ink.setTextAlign(Paint.Align.LEFT);
+                outlined(c, ink, "Measuring...", dp(8), base);
+            }
+            for (int i = 0; i < names.size(); i++) {
+                int top = i * dp(25), to = (int) Math.round(w * parts.get(i));
+                back.setBounds(0, top, w, top + row);
+                back.draw(c);
+                fill.setColor(faint(PERFORMANCE_COLOR));
+                c.drawRect(0, top, w, top + row, fill);
+                if (to > 0) {
+                    bar.setBounds(0, top, to, top + row);
+                    bar.draw(c);
+                }
+                ink.setTypeface(NARROW);
+                ink.setTextAlign(Paint.Align.LEFT);
+                outlined(c, ink, names.get(i), dp(8), top + base);
+                ink.setTypeface(LABEL);
+                ink.setTextAlign(Paint.Align.RIGHT);
+                outlined(c, ink, values.get(i), w - dp(7), top + base);
+            }
+        }
+    }
+
     // ---- building blocks ----------------------------------------------------------------------
     private interface BoolListener { void on(boolean value); }
 
@@ -1242,7 +1426,11 @@ final class ShaderFxMenu {
 
     // ---- drawn like the overlays --------------------------------------------------------------------
     private int accent() {
-        return sPage >= PLATES ? ADDONS_COLOR : GRAPHICS_COLOR;
+        return colorOf(sPage);
+    }
+
+    private static int colorOf(int page) {
+        return page == PERFORMANCE ? PERFORMANCE_COLOR : page >= PLATES ? ADDONS_COLOR : GRAPHICS_COLOR;
     }
 
     private static int faint(int color) {
@@ -1406,21 +1594,21 @@ final class ShaderFxMenu {
             float y = h / 2f + ink.getTextSize() * 0.36f;
             ink.setTypeface(NARROW);
             ink.setTextAlign(Paint.Align.LEFT);
-            outlined(c, name, dp(8), y);
+            outlined(c, ink, name, dp(8), y);
             ink.setTypeface(LABEL);
             ink.setTextAlign(Paint.Align.RIGHT);
-            outlined(c, value, w - dp(7), y);
+            outlined(c, ink, value, w - dp(7), y);
         }
+    }
 
-        private void outlined(Canvas c, String s, float x, float y) {
-            ink.setStyle(Paint.Style.STROKE);
-            ink.setStrokeWidth(Math.max(1.5f, dp(1.4f)));
-            ink.setColor(0xD9000000);
-            c.drawText(s, x, y, ink);
-            ink.setStyle(Paint.Style.FILL);
-            ink.setColor(TEXT);
-            c.drawText(s, x, y, ink);
-        }
+    private void outlined(Canvas c, Paint ink, String s, float x, float y) {
+        ink.setStyle(Paint.Style.STROKE);
+        ink.setStrokeWidth(Math.max(1.5f, dp(1.4f)));
+        ink.setColor(0xD9000000);
+        c.drawText(s, x, y, ink);
+        ink.setStyle(Paint.Style.FILL);
+        ink.setColor(TEXT);
+        c.drawText(s, x, y, ink);
     }
 
     private TextView heading(String s, int sp, int color) {

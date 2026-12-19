@@ -713,6 +713,7 @@ bool uploadKtx(GLenum target, const Ktx &k, bool srgb, bool immutable) {
 bool handleLevel0(GLuint tex, GLenum target, int w, int h, GLenum internal, GLenum format, GLenum type,
                   const void *data, size_t size, int alignment, bool immutable, bool wantMips) {
     FreezeTimer timer(kFreezeTextures);
+    PerfScope perf(kPerfTextures);
     noteFormat(format == 0 ? internal : (internal ? internal : format));
     uint64_t hash = hashBytes(static_cast<const uint8_t *>(data), size, ((uint64_t) w << 32) ^ h);
     std::string key = makeKey(hash, w, h, internal, format, type);

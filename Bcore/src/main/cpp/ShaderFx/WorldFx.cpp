@@ -1118,6 +1118,7 @@ void recordDamage(void *rep) {
 
 // Names (and "is it me") for casters seen by the damage hook: main thread, outside the hook.
 void resolveNames(void *g) {
+    PerfScope perf(kPerfMeter);
     if (!g || !gAd.charForId) return;
     std::vector<int> todo;
     {
@@ -1151,8 +1152,14 @@ void resolveNames(void *g) {
 void aggroDamage(void *rep);
 
 void my_TakeDamage(void *self, void *rep, bool b, const void *m) {
-    recordDamage(rep);
-    aggroDamage(rep);
+    {
+        PerfScope perf(kPerfMeter);
+        recordDamage(rep);
+    }
+    {
+        PerfScope perf(kPerfAggro);
+        aggroDamage(rep);
+    }
     orig_TakeDamage(self, rep, b, m);
 }
 
@@ -1297,6 +1304,7 @@ void aggroAttackState(MsgReader &r) {
 void (*orig_HandleMessage)(void *, void *, const void *) = nullptr;
 void my_HandleMessage(void *self, void *msg, const void *m) {
     if (config().addonAggro) {
+        PerfScope perf(kPerfAggro);
         MsgReader r(msg);
         if (r.ok) {
             int env = r.byte();
@@ -1701,6 +1709,7 @@ bool projectPoint(const Input &in, const float *pos, float up, float maxD, float
 
 // Game thread: copy what the nameplates need, and hide the names they replace.
 void readPlates(void *g) {
+    PerfScope perf(kPerfPlates);
     static Input in;
     in.clear();
     auto finish = [&]() { handOver(in, gPlatesNext, gPlatesWaiting); };
@@ -1878,6 +1887,7 @@ void writeEffects(const Input &in, const Entity &of, std::string &out, char tag)
 
 // Our thread: the nameplate lines for the overlay.
 void writePlates(const Input &in) {
+    PerfScope perf(kPerfPlates);
     std::string out = in.uiOpen ? "U|1\n" : "";
     char buf[320];
     if (in.known) for (const Entity &p : in.entities) {
@@ -1910,6 +1920,7 @@ std::string gParty;
 
 // Game thread: copy what the party / raid frames need.
 void readParty(void *g) {
+    PerfScope perf(kPerfParty);
     static Input in;
     in.clear();
     void *pl = (g && gAd.gPlayer) ? at<void *>(g, gAd.gPlayer) : nullptr;
@@ -1996,6 +2007,7 @@ void readParty(void *g) {
 
 // Our thread: the party / raid frame lines for the overlay.
 void writeParty(const Input &in) {
+    PerfScope perf(kPerfParty);
     std::string out = in.raid ? "G|1\n" : "";
     std::map<int, AggroState> aggro;
     if (config().aggroParty) aggro = aggroStates();
@@ -2602,6 +2614,7 @@ void applyGameParty() {
 }
 
 void buildMeter() {
+    PerfScope perf(kPerfMeter);
     std::string out;
     std::map<int, Who> who;
     {   // the game's damage handling waits on this lock: only take what's new
@@ -2659,6 +2672,7 @@ void runJobs() {
     static std::mutex one;  // only one thread at a time, also while the setting changes
     static Input plates, party;
     std::lock_guard<std::mutex> running(one);
+    PerfScope perf(kPerfShared);
     double start = nowSec();
     bool doPlates, doParty, doMeter;
     std::vector<std::function<void()>> tasks;
@@ -2734,6 +2748,7 @@ void addonsOnMainThread() {
     lookAddons();
     void *pl = (g && gAd.gPlayer) ? at<void *>(g, gAd.gPlayer) : nullptr;
     if (config().addonAggro) {
+        PerfScope perf(kPerfAggro);
         maintainAggro(g, pl);
         tracking = true;
     }
@@ -3015,19 +3030,34 @@ void worldTick() {
     // Sample independently of frame rate. A slow frame rate must not expire active fog.
     static double nextFog=0;
     double now=nowSec();
-    if (now>=nextFog) { refreshZoneFog(); nextFog=now+0.10; }
+    perfGameTick();
+    if (now>=nextFog) {
+        PerfScope perf(kPerfFog);
+        refreshZoneFog();
+        nextFog=now+0.10;
+    }
     {
+        PerfScope perf(kPerfWorld);
         FreezeTimer timer(kFreezeLimits);
         if (due(nextLimits, 2.0)) applyOnMainThread();
         if (due(nextAttach, 0.5)) attachRenderEvent();
     }
-    holdScenery();                               // every frame: the game recomputes it
-    if (config().worldTweaks) holdZoom();
+    {
+        PerfScope perf(kPerfWorld);
+        holdScenery();                           // every frame: the game recomputes it
+        if (config().worldTweaks) holdZoom();
+    }
     projectionRead=false;
     {
         FreezeTimer timer(kFreezeAddons);
-        addonsOnMainThread();
-        if (!projectionRead && zoneFogActive) readCameraWithoutLabels();
+        {
+            PerfScope perf(kPerfShared);
+            addonsOnMainThread();
+        }
+        if (!projectionRead && zoneFogActive) {
+            PerfScope perf(kPerfFog);
+            readCameraWithoutLabels();
+        }
     }
     spent += nowSec() - now;
     ++frames;

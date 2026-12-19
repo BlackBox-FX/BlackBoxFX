@@ -463,6 +463,10 @@ struct FormatMemory {
 
 struct FxState {
     FormatMemory formats[4];
+    // targetFormats' last answer. Asking makes the drawing thread wait for the GPU driver to catch up.
+    struct { GLint fbo = -1; unsigned generation = 0; GLenum color = 0, depth = 0; bool withDepth = false; double until = 0; } target;
+    bool targetRemembered = false;  // this frame's formats weren't asked for
+    int statsAsked = 0;
     int nextFormat = 0;
     SmaaState smaa;
     bool enhanced = false;
@@ -641,8 +645,24 @@ GLuint linkInternal(const char *source, const char *what) {
     return program;
 }
 
+// Tightly packed uploads while this exists. Textures from memory are rare, so only they ask for these.
+struct UploadState {
+    static constexpr GLenum kNames[] = {GL_UNPACK_ALIGNMENT, GL_UNPACK_ROW_LENGTH, GL_UNPACK_IMAGE_HEIGHT,
+                                        GL_UNPACK_SKIP_PIXELS, GL_UNPACK_SKIP_ROWS, GL_UNPACK_SKIP_IMAGES};
+    GLint was[6];
+    UploadState() {
+        for (int i = 0; i < 6; i++) {
+            glGetIntegerv(kNames[i], &was[i]);
+            glPixelStorei(kNames[i], i == 0 ? 1 : 0);
+        }
+    }
+    ~UploadState() { for (int i = 0; i < 6; i++) glPixelStorei(kNames[i], was[i]); }
+    UploadState(const UploadState &) = delete;
+};
+
 GLuint makeTexture2D(GLint internalFormat, GLsizei w, GLsizei h, GLenum format, GLenum type,
                      const void *data, GLint filter) {
+    UploadState upload;
     GLuint tex = 0;
     glGenTextures(1, &tex);
     glBindTexture(GL_TEXTURE_2D, tex);
@@ -655,110 +675,66 @@ GLuint makeTexture2D(GLint internalFormat, GLsizei w, GLsizei h, GLenum format, 
 }
 
 
+// What the effects change of the game's GL state, to put it back afterwards. Every question to the driver costs
+// time, twice a frame, so each step saves only what it touches.
 struct SavedState {
+    static constexpr GLenum kCapNames[GameState::kCaps] = {GL_BLEND, GL_DEPTH_TEST, GL_SCISSOR_TEST, GL_STENCIL_TEST,
+            GL_CULL_FACE, GL_SAMPLE_ALPHA_TO_COVERAGE, GL_SAMPLE_COVERAGE, GL_RASTERIZER_DISCARD};
+    int units = 0;
+    bool volumes = false;
     GLint program, activeTexture, arrayBuffer, vao, unpackBuffer;
-    GLint tex2d[kUnitCount], tex3d[kUnitCount], sampler[kUnitCount];
+    GLint tex2d[kUnitCount], tex3d, sampler[kUnitCount];
     GLint drawFbo, readFbo, viewport[4];
-    GLint blendSrcRgb, blendDstRgb, blendSrcA, blendDstA, blendEqRgb, blendEqA;
-    GLint unpackAlignment, unpackRowLength, unpackImageHeight, unpackSkipPixels, unpackSkipRows, unpackSkipImages;
-    GLboolean blend, depth, scissor, stencil, cull, alphaToCoverage, sampleCoverage, rasterDiscard;
+    GameState game;
     GLboolean colorMask[4];
 
-    void save() {
+    // The step uses the first `count` texture units, and 3D textures only on kUnitLut. Leaves the last unit active.
+    void save(int count = kUnitCount) {
+        units = count;
+        volumes = count > kUnitLut;
+        game = gameState();
         glGetIntegerv(GL_CURRENT_PROGRAM, &program);
         glGetIntegerv(GL_ACTIVE_TEXTURE, &activeTexture);
-        for (int i = 0; i < kUnitCount; i++) {
+        for (int i = 0; i < units; i++) {
             glActiveTexture(GL_TEXTURE0 + i);
             glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex2d[i]);
-            glGetIntegerv(GL_TEXTURE_BINDING_3D, &tex3d[i]);
+            if (volumes && i == kUnitLut) glGetIntegerv(GL_TEXTURE_BINDING_3D, &tex3d);
             glGetIntegerv(GL_SAMPLER_BINDING, &sampler[i]);
+            if (sampler[i]) glBindSampler(i, 0);
         }
-        glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &arrayBuffer);
         glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
         unpackBuffer = unpackBufferBinding();
         glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFbo);
         glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &readFbo);
         glGetIntegerv(GL_VIEWPORT, viewport);
-        glGetIntegerv(GL_BLEND_SRC_RGB, &blendSrcRgb);
-        glGetIntegerv(GL_BLEND_DST_RGB, &blendDstRgb);
-        glGetIntegerv(GL_BLEND_SRC_ALPHA, &blendSrcA);
-        glGetIntegerv(GL_BLEND_DST_ALPHA, &blendDstA);
-        glGetIntegerv(GL_BLEND_EQUATION_RGB, &blendEqRgb);
-        glGetIntegerv(GL_BLEND_EQUATION_ALPHA, &blendEqA);
-        glGetIntegerv(GL_UNPACK_ALIGNMENT, &unpackAlignment);
-        glGetIntegerv(GL_UNPACK_ROW_LENGTH, &unpackRowLength);
-        glGetIntegerv(GL_UNPACK_IMAGE_HEIGHT, &unpackImageHeight);
-        glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &unpackSkipPixels);
-        glGetIntegerv(GL_UNPACK_SKIP_ROWS, &unpackSkipRows);
-        glGetIntegerv(GL_UNPACK_SKIP_IMAGES, &unpackSkipImages);
-        blend = glIsEnabled(GL_BLEND);
-        depth = glIsEnabled(GL_DEPTH_TEST);
-        scissor = glIsEnabled(GL_SCISSOR_TEST);
-        stencil = glIsEnabled(GL_STENCIL_TEST);
-        cull = glIsEnabled(GL_CULL_FACE);
-        alphaToCoverage = glIsEnabled(GL_SAMPLE_ALPHA_TO_COVERAGE);
-        sampleCoverage = glIsEnabled(GL_SAMPLE_COVERAGE);
-        rasterDiscard = glIsEnabled(GL_RASTERIZER_DISCARD);
         glGetBooleanv(GL_COLOR_WRITEMASK, colorMask);
 
-        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-        glPixelStorei(GL_UNPACK_IMAGE_HEIGHT, 0);
-        glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
-        glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
-        glPixelStorei(GL_UNPACK_SKIP_IMAGES, 0);
-        glDisable(GL_BLEND);
-        glDisable(GL_DEPTH_TEST);
-        glDisable(GL_SCISSOR_TEST);
-        glDisable(GL_STENCIL_TEST);
-        glDisable(GL_CULL_FACE);
-        glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
-        glDisable(GL_SAMPLE_COVERAGE);
-        glDisable(GL_RASTERIZER_DISCARD);
+        if (unpackBuffer) glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+        for (int i = 0; i < GameState::kCaps; i++) if (game.on[i]) glDisable(kCapNames[i]);
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-        for (int i = 0; i < kUnitCount; i++) glBindSampler(i, 0);
-    }
-
-    static void setEnabled(GLenum cap, GLboolean on) {
-        if (on) glEnable(cap); else glDisable(cap);
     }
 
     void restore() {
         glUseProgram(program);
         glBindVertexArray(vao);
-        glBindBuffer(GL_ARRAY_BUFFER, arrayBuffer);
-        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, unpackBuffer);
-        for (int i = 0; i < kUnitCount; i++) {
+        if (unpackBuffer) glBindBuffer(GL_PIXEL_UNPACK_BUFFER, unpackBuffer);
+        for (int i = 0; i < units; i++) {
             glActiveTexture(GL_TEXTURE0 + i);
             glBindTexture(GL_TEXTURE_2D, tex2d[i]);
-            glBindTexture(GL_TEXTURE_3D, tex3d[i]);
-            glBindSampler(i, sampler[i]);
+            if (volumes && i == kUnitLut) glBindTexture(GL_TEXTURE_3D, tex3d);
+            if (sampler[i]) glBindSampler(i, sampler[i]);
         }
         glActiveTexture(activeTexture);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, drawFbo);
         glBindFramebuffer(GL_READ_FRAMEBUFFER, readFbo);
         glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
-        glBlendFuncSeparate(blendSrcRgb, blendDstRgb, blendSrcA, blendDstA);
-        glBlendEquationSeparate(blendEqRgb, blendEqA);
-        glPixelStorei(GL_UNPACK_ALIGNMENT, unpackAlignment);
-        glPixelStorei(GL_UNPACK_ROW_LENGTH, unpackRowLength);
-        glPixelStorei(GL_UNPACK_IMAGE_HEIGHT, unpackImageHeight);
-        glPixelStorei(GL_UNPACK_SKIP_PIXELS, unpackSkipPixels);
-        glPixelStorei(GL_UNPACK_SKIP_ROWS, unpackSkipRows);
-        glPixelStorei(GL_UNPACK_SKIP_IMAGES, unpackSkipImages);
-        setEnabled(GL_BLEND, blend);
-        setEnabled(GL_DEPTH_TEST, depth);
-        setEnabled(GL_SCISSOR_TEST, scissor);
-        setEnabled(GL_STENCIL_TEST, stencil);
-        setEnabled(GL_CULL_FACE, cull);
-        setEnabled(GL_SAMPLE_ALPHA_TO_COVERAGE, alphaToCoverage);
-        setEnabled(GL_SAMPLE_COVERAGE, sampleCoverage);
-        setEnabled(GL_RASTERIZER_DISCARD, rasterDiscard);
+        glBlendFuncSeparate(game.blendSrcRgb, game.blendDstRgb, game.blendSrcA, game.blendDstA);
+        glBlendEquationSeparate(game.blendEqRgb, game.blendEqA);
+        if (!game.on[GameState::kBlend]) glDisable(GL_BLEND);  // the haze leaves it on
+        for (int i = 0; i < GameState::kCaps; i++) if (game.on[i]) glEnable(kCapNames[i]);
         glColorMask(colorMask[0], colorMask[1], colorMask[2], colorMask[3]);
     }
 };
-
 
 std::string bundledSource(const std::string &name) {
     for (const auto &p : kDefaultPresets) {
@@ -984,7 +960,9 @@ void loadLut(const std::string &name) {
         LOGW("LUT '%s' is malformed (%zu values)", name.c_str(), data.size() / 3);
         return;
     }
+    UploadState upload;
     glGenTextures(1, &gFx.lut);
+    glActiveTexture(GL_TEXTURE0 + kUnitLut);  // the only unit whose 3D texture is put back
     glBindTexture(GL_TEXTURE_3D, gFx.lut);
     glTexImage3D(GL_TEXTURE_3D, 0, GL_RGB8, size, size, size, 0, GL_RGB, GL_UNSIGNED_BYTE, data.data());
     glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -1087,6 +1065,9 @@ bool initResources() {
         LOGE("unsupported GL context (%s), effect disabled", version ? version : "null");
         return false;
     }
+    UploadState upload;
+    GLint arrayBuffer = 0;
+    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &arrayBuffer);
     const GLfloat verts[] = {-1.f, -1.f, 3.f, -1.f, -1.f, 3.f};
     glGenVertexArrays(1, &gFx.vao);
     glBindVertexArray(gFx.vao);
@@ -1095,11 +1076,13 @@ bool initResources() {
     glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STATIC_DRAW);
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+    glBindBuffer(GL_ARRAY_BUFFER, arrayBuffer);
 
     const unsigned char black[4] = {0, 0, 0, 255}, white[4] = {255, 255, 255, 255};
     gFx.black2d = makeTexture2D(GL_RGBA8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, black, GL_NEAREST);
     gFx.white2d = makeTexture2D(GL_RGBA8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, white, GL_NEAREST);
     glGenTextures(1, &gFx.dummy3d);
+    glActiveTexture(GL_TEXTURE0 + kUnitLut);
     glBindTexture(GL_TEXTURE_3D, gFx.dummy3d);
     glTexImage3D(GL_TEXTURE_3D, 0, GL_RGBA8, 1, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, black);
 
@@ -1258,12 +1241,31 @@ void targetFormats(GLint fbo, GLenum &color, GLenum &depth) {
         else depth = GL_DEPTH_COMPONENT16;
         return;
     }
+    auto &known = gFx.target;
+    const unsigned generation = renderTargetGeneration();
+    const double now = nowSec();
+    gFx.targetRemembered = generation && known.fbo == fbo && known.generation == generation &&
+                           known.withDepth == useDepth() && now < known.until;
+    if (gFx.targetRemembered) {
+        color = known.color;
+        depth = known.depth;
+        return;
+    }
+    gFx.statsAsked++;
     AttachmentInfo c = readAttachment(GL_COLOR_ATTACHMENT0);
     color = c.internal && transferFormat(c.internal, f, t) ? c.internal : GL_RGBA8;
-    if (!useDepth()) { depth = 0; return; }
-    AttachmentInfo d = readAttachment(GL_DEPTH_ATTACHMENT);
-    if (!d.internal) d = readAttachment(GL_DEPTH_STENCIL_ATTACHMENT);
-    depth = d.internal && transferFormat(d.internal, f, t) ? d.internal : 0;
+    depth = 0;
+    if (useDepth()) {
+        AttachmentInfo d = readAttachment(GL_DEPTH_ATTACHMENT);
+        if (!d.internal) d = readAttachment(GL_DEPTH_STENCIL_ATTACHMENT);
+        depth = d.internal && transferFormat(d.internal, f, t) ? d.internal : 0;
+    }
+    known.fbo = fbo;
+    known.generation = generation;
+    known.color = color;
+    known.depth = depth;
+    known.withDepth = useDepth();
+    known.until = now + 0.5;  // and ask again now and then, whatever happens
 }
 
 bool allocateColor(Target &t, GLint width, GLint height, bool mips, GLenum internal) {
@@ -1625,6 +1627,7 @@ GLuint fogStep(const ZoneFog &fog, int fbo, int width, int height, double now) {
         gFx.gridAt=0;
         return gFx.black2d;
     }
+    PerfScope perf(kPerfFog, kPerfGpu);
     if (!gFx.fogStepProgram) {
         GLuint p=gFx.fogStepProgram=linkInternal(kFogStepShader,"fog projection check");
         if (!p) { gFx.gridFailed=true; return gFx.black2d; }
@@ -1666,6 +1669,7 @@ GLuint fogStep(const ZoneFog &fog, int fbo, int width, int height, double now) {
 
 void runSky(bool depthValid) {
     if (!depthValid || !gFx.skyProgram) return;
+    PerfScope perf(kPerfDepth, kPerfGpu);
     const Target &previous = gFx.sky[gFx.skyIndex];
     const Target &next = gFx.sky[1 - gFx.skyIndex];
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, next.fbo);
@@ -1692,6 +1696,7 @@ bool runAo(bool depthValid) {
     bool wanted = depthValid && gFx.aoProgram && gFx.presetAo > 0.0f &&
                   !(config().thermalGuard && config().thermalLevel >= 2);
     if (!wanted) return false;
+    PerfScope perf(kPerfDepth, kPerfGpu);
     GLint w = std::max(1, gFx.scene.width / 2), h = std::max(1, gFx.scene.height / 2);
     if (gFx.ao.width != w || gFx.ao.height != h) {
         glBindTexture(GL_TEXTURE_2D, gFx.ao.texture);
@@ -1728,12 +1733,21 @@ bool runAo(bool depthValid) {
 
 void captureDepth(GLint fbo, GLint x, GLint y, GLint w, GLint h, GLenum internal) {
     if (!useDepth()) return;
+    PerfScope perf(kPerfDepth, kPerfDrawing);
     if (!ensureDepthTarget(w, h, internal)) return;
     while (glGetError() != GL_NO_ERROR) {}
     glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gFx.depthFbo);
-    glBlitFramebuffer(x, y, x + w, y + h, 0, 0, w, h, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+    {
+        PerfScope perfCopy(kPerfDepth, kPerfGpu);
+        glBlitFramebuffer(x, y, x + w, y + h, 0, 0, w, h, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+    }
     GLenum err = glGetError();
+    if (err != GL_NO_ERROR && gFx.targetRemembered) {  // the game changed its target unseen: ask again next time
+        LOGW("depth capture from fbo %d failed (0x%x) with a remembered format", fbo, err);
+        gFx.target.until = 0;
+        return;
+    }
     if (err != GL_NO_ERROR) {
         LOGE("depth capture from fbo %d (format 0x%x) failed (0x%x), depth effects unavailable",
              fbo, internal, err);
@@ -1781,7 +1795,7 @@ void collectTimers() {
 
 void beginFrameTiming() {
     gFx.timingThisFrame = false;
-    if (!gFx.timerSupported || !config().stats) return;
+    if (!gFx.timerSupported || !config().stats || gPerfOn) return;  // the Performance page has its own queries
     collectTimers();
     if (gFx.slotBusy[gFx.timerIndex]) return;
     gFx.slotBusy[gFx.timerIndex] = true;
@@ -1896,6 +1910,7 @@ void processFrame(bool beforeUi, GLint fbo, GLint rx, GLint ry, GLint width, GLi
     }
     double start = nowSec();
     if (width <= 0 || height <= 0) return;
+    PerfScope perf(kPerfLook, kPerfDrawing);
 
     setRenderHooksBusy(true);
     SavedState saved{};
@@ -1930,6 +1945,7 @@ void processFrame(bool beforeUi, GLint fbo, GLint rx, GLint ry, GLint width, GLi
     if (ok) {
         glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gFx.scene.fbo);
+        PerfScope perfCopy(kPerfLook, kPerfGpu);
         glBlitFramebuffer(rx, ry, rx + width, ry + height, 0, 0, width, height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
     }
     GLenum err = glGetError();
@@ -1942,6 +1958,7 @@ void processFrame(bool beforeUi, GLint fbo, GLint rx, GLint ry, GLint width, GLi
         return;
     }
     if (!ok || err != GL_NO_ERROR) {
+        gFx.target.until = 0;
         gFx.consecutiveFailures++;
         LOGE("frame capture failed (0x%x) %dx%d, attempt %d", err, width, height, gFx.consecutiveFailures);
         if (gFx.consecutiveFailures >= kMaxConsecutiveFailures) {
@@ -1966,10 +1983,17 @@ void processFrame(bool beforeUi, GLint fbo, GLint rx, GLint ry, GLint width, GLi
 
     chooseClip(depthValid, beforeUi, fbo, start);
 
-    runSpatialAA();
-    runTaa();
+    {
+        PerfScope perfEdges(config().fxaa ? kPerfEdges : kPerfLook, kPerfGpu);
+        runSpatialAA();
+    }
+    {
+        PerfScope perfTaa(config().temporalAa > 0 ? kPerfTaa : kPerfLook, kPerfGpu);
+        runTaa();
+    }
 
     if (mips) {
+        PerfScope perfMips(bloom ? kPerfBloom : kPerfLook, kPerfGpu);
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, gFx.scene.texture);
         glGenerateMipmap(GL_TEXTURE_2D);
@@ -1977,6 +2001,7 @@ void processFrame(bool beforeUi, GLint fbo, GLint rx, GLint ry, GLint width, GLi
     endStage(kStageCapture);
 
     if (bloom) {
+        PerfScope perfBloom(kPerfBloom, kPerfGpu);
         beginStage(kStageBloom);
         bloom = runBloom();
         endStage(kStageBloom);
@@ -2045,7 +2070,10 @@ void processFrame(bool beforeUi, GLint fbo, GLint rx, GLint ry, GLint width, GLi
     glUniform1f(gFx.uFar, gFx.frameFar);
     glUniform1f(gFx.uLutSize, gFx.lutSize);
     glUniform1f(gFx.uLutStrength, gFx.lut ? config().lutStrength.load() : 0.0f);
-    drawFullscreen();
+    {
+        PerfScope perfFinal(kPerfLook, kPerfGpu);
+        drawFullscreen();
+    }
     endStage(kStageFinal);
 
     endFrameTiming();
@@ -2130,15 +2158,15 @@ void endFrame() {
                                 gFx.stageSum[s] / gFx.stageSamples[s]);
             }
             LOGI("stats: %.1f fps | effect %s '%s' | cpu %.2f ms gpu %.2f ms (%s) | before-HUD %d%% (event %d%%) depth %d%% (saved %d%%) "
-                 "| lut %s | battery %.1fC heat level %d",
+                 "| target asked for %d times | lut %s | battery %.1fC heat level %d",
                  gFx.statsFrames / elapsed, config().enabled ? "ON" : "OFF", gFx.activePreset.c_str(),
                  gFx.statsFxTime * 1000.0 / n,
                  gFx.gpuTimeSamples ? gFx.gpuTimeSum / gFx.gpuTimeSamples : -1.0, stages,
                  gFx.statsUiSplits * 100 / n, gFx.statsEventFrames * 100 / n, gFx.statsDepthFrames * 100 / n, gFx.statsSnapshotFrames * 100 / n,
-                 gFx.lut ? gFx.loadedLut.c_str() : "none", config().batteryTemp.load(), config().thermalLevel.load());
+                 gFx.statsAsked, gFx.lut ? gFx.loadedLut.c_str() : "none", config().batteryTemp.load(), config().thermalLevel.load());
         }
         gFx.statsStart = now;
-        gFx.statsEventFrames = 0;
+        gFx.statsEventFrames = gFx.statsAsked = 0;
         gFx.statsFrames = gFx.statsUiSplits = gFx.statsDepthFrames = gFx.statsSnapshotFrames = 0;
         gFx.statsFxTime = gFx.gpuTimeSum = 0;
         gFx.gpuTimeSamples = 0;
@@ -2161,6 +2189,7 @@ void onSwap() {
     if (textureReplaceActive()) {
         setRenderHooksBusy(true);
         FreezeTimer timer(kFreezeMips);
+        PerfScope perf(kPerfTextures, kPerfGpu);
         texReplaceFlushMips();  // mipmaps for textures the game rendered into this frame
         setRenderHooksBusy(false);
     }
@@ -2175,6 +2204,7 @@ void onSwap() {
     if (frameUsedRenderEvent()) gFx.statsEventFrames++;
     renderHooksEndFrame();
     if (gFx.context != EGL_NO_CONTEXT) endFrame();
+    perfFrameEnd();
 }
 
 EGLBoolean my_eglSwapBuffers(EGLDisplay display, EGLSurface surface) {
@@ -2226,8 +2256,9 @@ bool runEarlyHaze(int fbo, int x, int y, int width, int height) {
         if (zoneFog.expires > start) f = zoneFog;
     }
     if (f.mode != 1 || 0.299f * f.rgb[0] + 0.587f * f.rgb[1] + 0.114f * f.rgb[2] < 0.5f) return false;
+    PerfScope perf(kPerfFog, kPerfDrawing);
     SavedState saved{};
-    saved.save();
+    saved.save(2);
     while (glGetError() != GL_NO_ERROR) {}
     bool ok = false;
     if (!gFx.hazeProgram) {
@@ -2266,7 +2297,10 @@ bool runEarlyHaze(int fbo, int x, int y, int width, int height) {
             glBlendEquation(GL_FUNC_ADD);
             glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
             glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
-            drawFullscreen();
+            {
+                PerfScope perfDraw(kPerfFog, kPerfGpu);
+                drawFullscreen();
+            }
             GLenum err = glGetError();
             ok = err == GL_NO_ERROR;
             if (!ok) {
@@ -2298,7 +2332,7 @@ void captureDepthBeforeClear(int fbo, int sceneDraws) {
     if (width <= 0 || height <= 0) return;
     setRenderHooksBusy(true);
     SavedState saved{};
-    saved.save();
+    saved.save(1);
     if (!gFx.surfaceKnown) readSurfaceFormat();
     glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
     GLenum colorFormat = 0, depthFormat = 0;
@@ -2329,7 +2363,7 @@ void captureDepthNow() {
     if (width <= 0 || height <= 0) return;
     setRenderHooksBusy(true);
     SavedState saved{};
-    saved.save();
+    saved.save(1);
     if (!gFx.surfaceKnown) readSurfaceFormat();
     GLenum colorFormat = 0, depthFormat = 0;
     targetFormats(0, colorFormat, depthFormat);
@@ -2425,6 +2459,11 @@ Java_top_niunaijun_blackbox_closecode_ShaderFxNative_resetPreset(JNIEnv *env, jc
 extern "C" JNIEXPORT jstring JNICALL
 Java_top_niunaijun_blackbox_closecode_ShaderFxNative_addonFrame(JNIEnv *env, jclass) {
     return env->NewStringUTF(fx::addonsSnapshot().c_str());
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_top_niunaijun_blackbox_closecode_ShaderFxNative_performance(JNIEnv *env, jclass) {
+    return env->NewStringUTF(fx::perfSnapshot().c_str());
 }
 
 extern "C" JNIEXPORT void JNICALL
