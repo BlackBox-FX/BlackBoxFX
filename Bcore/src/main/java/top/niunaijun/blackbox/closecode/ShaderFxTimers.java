@@ -1,6 +1,10 @@
 package top.niunaijun.blackbox.closecode;
 
 import java.io.File;
+import java.io.FileOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ExecutorService;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -73,6 +77,46 @@ final class ShaderFxTimers {
         }
     }
 
+    static synchronized void shownIndices(List<Integer> indices) {
+        load();
+        indices.clear();
+        for (int i = 0; i < LIST.size(); ++i) if (LIST.get(i).shown) indices.add(i);
+    }
+
+    static synchronized Timer get(int i) { return LIST.get(i); }
+
+    // One ordered writer. Keep the newest complete snapshot if storage falls behind.
+    private static final ExecutorService WRITER = Executors.newSingleThreadExecutor();
+    private static String pending;
+    private static boolean writing;
+
+    private static void drain() {
+        for (;;) {
+            String snapshot;
+            synchronized (ShaderFxTimers.class) {
+                if (pending == null) { writing = false; return; }
+                snapshot = pending;
+                pending = null;
+            }
+            File tmp = new File(FILE.getParentFile(), "timers.txt.tmp");
+            try {
+                try (FileOutputStream stream = new FileOutputStream(tmp)) {
+                    stream.write(snapshot.getBytes(StandardCharsets.UTF_8));
+                    stream.getFD().sync();
+                }
+                if (android.os.Build.VERSION.SDK_INT >= 26) {
+                    java.nio.file.Files.move(tmp.toPath(), FILE.toPath(),
+                            java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                } else if (!tmp.renameTo(FILE)) {
+                    throw new java.io.IOException("Timer file rename failed");
+                }
+            } catch (java.io.IOException | SecurityException error) {
+                System.err.println("ShaderFx timer save failed: " + error);
+            }
+        }
+    }
+
     private static void save() {
         StringBuilder b = new StringBuilder();
         for (Timer t : LIST) {
@@ -81,7 +125,11 @@ final class ShaderFxTimers {
                     .append(t.state).append('\t').append(t.endAt).append('\t').append(t.left).append('\t')
                     .append(t.shown ? 1 : 0).append('\n');
         }
-        ShaderFxFiles.write(FILE, b.toString());
+        pending = b.toString();
+        if (!writing) {
+            writing = true;
+            WRITER.execute(ShaderFxTimers::drain);
+        }
     }
 
     private static String clean(String s) {
@@ -109,7 +157,7 @@ final class ShaderFxTimers {
     // ---- the panel's buttons ----
     /** Tap on a timer: start, pause, resume, or start again when done. */
     static synchronized void toggle(int i, long now) {
-        load();
+        tick(now);
         if (i < 0 || i >= LIST.size()) return;
         Timer t = LIST.get(i);
         switch (t.state) {
@@ -137,9 +185,9 @@ final class ShaderFxTimers {
     }
 
     /** Resets the ones on the panel. */
-    static synchronized void resetAll() {
+    static synchronized void resetAll(List<Integer> page) {
         load();
-        for (Timer t : LIST) if (t.shown) t.state = IDLE;
+        for (int i : page) if (i < LIST.size() && LIST.get(i).shown) LIST.get(i).state = IDLE;
         save();
     }
 
@@ -151,11 +199,13 @@ final class ShaderFxTimers {
     }
 
     /** Pauses everything running on the panel; when nothing there is running, resumes what's paused. */
-    static synchronized void pauseAll(long now) {
-        load();
+    static synchronized void pauseAll(long now, List<Integer> page) {
+        tick(now);
         boolean anyRunning = false;
-        for (Timer t : LIST) anyRunning |= t.shown && t.state == RUNNING;
-        for (Timer t : LIST) {
+        for (int i : page) if (i < LIST.size()) anyRunning |= LIST.get(i).shown && LIST.get(i).state == RUNNING;
+        for (int i : page) {
+            if (i >= LIST.size()) continue;
+            Timer t = LIST.get(i);
             if (!t.shown) continue;
             if (anyRunning && t.state == RUNNING) {
                 t.left = Math.max(0, t.endAt - now);

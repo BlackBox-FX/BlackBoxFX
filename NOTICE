@@ -14,6 +14,10 @@ This product includes third-party software:
   xDL - dynamic symbol lookup (Bcore/src/main/cpp/xdl)
     https://github.com/hexhacking/xDL - MIT License
 
+  SMAA - edge smoothing (Bcore/src/main/cpp/ShaderFx/third_party/smaa)
+    https://github.com/iryoku/smaa - MIT License, Copyright (C) 2013 Jorge Jimenez,
+    Jose I. Echevarria, Belen Masia, Fernando Navarro, Diego Gutierrez
+
   JUnit (Bcore/src/main/assets/junit.jar)
     https://junit.org - Common Public License 1.0 / Eclipse Public License 1.0
 

@@ -228,6 +228,7 @@ void loadConfig() {
     std::string text;
     if (!readFile(path("config.txt"), text)) return;
     Config &c = config();
+    bool master = true, plates = true, party = false;
     size_t pos = 0;
     while (pos < text.size()) {
         size_t end = text.find('\n', pos);
@@ -243,6 +244,7 @@ void loadConfig() {
         int i = atoi(v.c_str());
         if (key == "enabled") c.enabled = parseBool(v);
         else if (key == "mipmaps") c.mipmaps = parseBool(v);
+        else if (key == "enhanced_smaa") c.enhancedSmaa = parseBool(v);
         else if (key == "fxaa") c.fxaa = parseBool(v);
         else if (key == "temporal_aa") c.temporalAa = std::max(0.0f, std::min(1.0f, f));
         else if (key == "texture_replace") c.textureReplace = parseBool(v);
@@ -257,11 +259,13 @@ void loadConfig() {
         else if (key == "hook_textures") c.hookTextures = parseBool(v);
         else if (key == "hook_render_targets") c.hookRenderTargets = parseBool(v);
         else if (key == "hook_draws") c.hookDraws = parseBool(v);
+        else if (key == "render_event") c.renderEvent = parseBool(v);
         else if (key == "bloom") c.bloom = parseBool(v);
         else if (key == "bloom_threshold") c.bloomThreshold = f;
         else if (key == "bloom_radius") c.bloomRadius = f;
         else if (key == "lut_strength") c.lutStrength = f;
         else if (key == "hud_exclude") c.hudExclude = parseBool(v);
+        else if (key == "zone_fog_fix") c.zoneFogFix = parseBool(v);
         else if (key == "depth_effects") c.depthEffects = parseBool(v);
         else if (key == "camera_near") c.cameraNear = f;
         else if (key == "camera_far") c.cameraFar = f;
@@ -300,7 +304,9 @@ void loadConfig() {
         else if (key == "addon_party_mine") c.addonPartyMine = parseBool(v);
         else if (key == "addon_hide_game_party") c.addonHideGameParty = parseBool(v);
         else if (key == "addon_raid") c.addonRaid = parseBool(v);
-        else if (key == "addon_aggro") c.addonAggro = parseBool(v);
+        else if (key == "addon_aggro") master = parseBool(v);
+        else if (key == "addon_aggro_plates") plates = parseBool(v);
+        else if (key == "addon_aggro_party") party = parseBool(v);
         else if (key == "addon_timer") c.addonTimer = parseBool(v);
         else if (key == "addon_meter_mode") c.addonMeterHeal = (v == "healing");
         else if (key == "world_zoom_out") c.worldZoomOut = std::max(1.0f, std::min(2.0f, f));
@@ -313,7 +319,28 @@ void loadConfig() {
             c.lut = v;
         }
     }
+    c.aggroPlates = master && plates && c.addonNameplates;
+    c.aggroParty = master && party && c.addonParty;
+    c.addonAggro = c.aggroPlates || c.aggroParty;
     c.generation++;
+}
+
+// Only migrate known Enhanced v1 and v2 defaults.
+// Edited shaders with any other changes stay intact until Reset Enhanced.
+static bool legacyEnhanced(const std::string &text) {
+    uint64_t hash = 14695981039346656037ULL;
+    for (unsigned char b : text) if (b != '\r') hash = (hash ^ b) * 1099511628211ULL;
+    return hash == 0x960841ce987e619cULL || hash == 0x8f52becb3830fa06ULL || hash == 0xb8cc77f90a61b8c6ULL;
+}
+
+static void upgradeEnhanced(const std::string &file, const std::string &previous, const char *source) {
+    std::string backup = file + ".pre-v3.bak", tmp = file + ".v3.tmp", check;
+    if (mtimeOf(backup) < 0) writeFile(backup, previous);
+    if (!readFile(backup, check) || check != previous) return;
+    writeFile(tmp, source);
+    if (readFile(tmp, check) && check == source && rename(tmp.c_str(), file.c_str()) == 0)
+        LOGI("installed Enhanced revision 3; previous shader backed up");
+    else unlink(tmp.c_str());
 }
 
 void installDefaults() {
@@ -324,6 +351,8 @@ void installDefaults() {
         std::string existing;
         if (!readFile(file, existing)) {
             writeFile(file, p.source);
+        } else if (std::string(p.name) == "enhanced") {
+            if (legacyEnhanced(existing)) upgradeEnhanced(file, existing, p.source);
         } else if (existing.find(SHADERFX_PRESET_TAG) == std::string::npos &&
                    existing.find("#version") == std::string::npos) {
             writeFile(file + ".bak", existing);

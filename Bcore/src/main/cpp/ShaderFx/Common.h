@@ -19,10 +19,49 @@ using GLenumFx = unsigned int;  // GLenum, without pulling GL headers into every
 
 constexpr const char *kDir = "/sdcard/Download/ShaderFx";
 
+struct ZoneFog {
+    float rgb[3]{};
+    float mode = 0, start = 0, end = 0, density = 0;
+    double expires = 0;
+    uintptr_t regionOwner = 0;  // identity only, never dereferenced on the render thread
+};
+struct ClipPlanes { float nearZ=0, farZ=0; };
+// In GLES perspective projection, NDC z = a + b / eyeDistance.
+// A rigid view transform preserves the proportional xyz parts of rows 2/3.
+// Reject orthographic, oblique and reversed projections rather than guessing.
+inline ClipPlanes perspectiveClip(const float *m) {
+    double norm=0, dot=0;
+    for (int i=0;i<12;i+=4) {
+        norm+=double(m[i+3])*m[i+3];
+        dot+=double(m[i+2])*m[i+3];
+    }
+    if (!(norm>0.9999 && norm<1.0001)) return {};
+    const double a=dot/norm, b=m[14]-a*m[15];
+    if (!(a>1.0 && a<1.2 && b<0)) return {};
+    for (int i=0;i<12;i+=4)
+        if (std::fabs(m[i+2]-a*m[i+3])>0.00001) return {};
+    const double n=-b/(a+1), f=-b/(a-1);
+    if (!(n>0.001 && n<10 && f>10 && f<100000 && f>n)) return {};
+    return {float(n),float(f)};
+}
+struct SceneCamera {
+    ClipPlanes clip{};
+    double at=0;
+};
+inline SceneCamera sceneCamera;
+inline std::mutex cameraLock;
+ClipPlanes projectionForDepth(int fbo);
+extern thread_local ZoneFog drawFog;
+inline std::mutex zoneFogMutex;
+inline ZoneFog zoneFog;
+inline std::atomic<bool> zoneFogActive{false};
+
 struct Config {
+    std::atomic<bool> zoneFogFix{true};
     std::atomic<bool> enabled{true};
     std::atomic<bool> mipmaps{true};
     // Post-process anti-aliasing on the 3D scene (works on any GPU, unlike MSAA).
+    std::atomic<bool> enhancedSmaa{true};
     std::atomic<bool> fxaa{true};
     // Temporal anti-aliasing strength 0..1 (0 = off): blends with previous frames, clamped to
     // the current pixel's neighbourhood, to stop shimmering on fine detail and thin edges.
@@ -44,6 +83,7 @@ struct Config {
     std::atomic<bool> hookTextures{true};       // anisotropic + trilinear filtering
     std::atomic<bool> hookRenderTargets{true};  // 32-bit / MSAA scene render targets
     std::atomic<bool> hookDraws{true};          // HUD exclusion + depth capture
+    std::atomic<bool> renderEvent{true};        // Unity calls us after the world camera (else: guess from UI shaders)
     std::atomic<bool> bloom{false};
     std::atomic<float> bloomThreshold{0.72f};
     std::atomic<float> bloomRadius{1.0f};
@@ -52,8 +92,7 @@ struct Config {
     std::atomic<bool> depthEffects{true};
     std::atomic<float> cameraNear{0.3f};
     std::atomic<float> cameraFar{500.0f};
-    std::atomic<float> sceneNear{0}, sceneFar{0};
-    std::atomic<int> sceneFbo{-1};
+
     std::atomic<bool> stats{false};      // a stats line in the system log every 5 s
     std::atomic<bool> debugFiles{false}; // diagnostic files: textures/replaced_log.txt, world_status.txt, world_dump.txt
 
@@ -97,7 +136,7 @@ struct Config {
     std::atomic<float> worldZoomOut{1.6667f};  // camera max zoom-out x this (game 4.2 -> 7)
     std::atomic<bool> addonRaid{false};        // raid mode: every player around you, as a grid
     std::atomic<float> addonRaidRange{60.0f};  // metres
-    std::atomic<bool> addonAggro{true};        // threat colours on the party / raid frames
+    std::atomic<bool> aggroPlates{true}, aggroParty{false}, addonAggro{true};        // threat colours on the party / raid frames
     std::atomic<bool> addonTimer{false};       // the timers panel (drawn in Java; needs to know you're in the world)
 
     std::atomic<bool> thermalGuard{false};  // heat guard removed (always off)
@@ -106,7 +145,7 @@ struct Config {
     std::atomic<float> batteryTemp{NAN};
 
     std::atomic<int> generation{0};
-    std::atomic<bool> forceReload{false};
+    std::atomic<bool> forceReload{false}, reloadSettings{false};
 
     std::atomic<float> lastFps{0};
     std::atomic<float> lastGpuMs{-1};
@@ -176,7 +215,13 @@ void addonsSelectMember(int serverId);  // party frame tapped: select that membe
 
 void runEffectBeforeUi(int fbo, int x, int y, int width, int height);
 void captureDepthNow();
+constexpr int kEventWorldDone = 0, kEventOpaqueDone = 1;
+void onWorldCameraEvent(int eventId);  // render thread, from Unity's command buffers
+bool runEarlyHaze(int fbo, int x, int y, int width, int height);
+bool frameUsedRenderEvent();
 
+bool depthTrackingActive();
+bool effectAlreadyProcessed();
 void renderHooksEndFrame();
 int drawsSinceDepthClear(int fbo);
 void captureDepthBeforeClear(int fbo, int sceneDraws);

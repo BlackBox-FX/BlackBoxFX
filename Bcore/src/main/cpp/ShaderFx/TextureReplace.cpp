@@ -178,6 +178,7 @@ struct TexState {
     GLsizei width = 0, height = 0;
     bool replaced = false;   // game uploads to this texture are now ignored
     bool autoMip = false;    // the game made it without mipmaps; we keep a generated chain on it
+    bool mipFailed = false;  // the driver refused a chain for this render texture: don't retry every frame
     long long bytes = 0;     // GPU memory our replacement uses (counted in the budget)
 };
 
@@ -917,6 +918,7 @@ void texReplaceAfterTexImage2D(GLenumFx target, int level, int internal, int w, 
         st.width = w;
         st.height = h;
         st.internal = (GLenum) internal;
+        st.mipFailed = false;  // new storage: worth one new try
         return;
     }
     if (!autoMipCandidate(w, h, (GLenum) internal)) return;
@@ -958,7 +960,10 @@ void texReplaceOnFramebufferLeave(unsigned int fbo) {
     std::lock_guard<std::mutex> g(gLock);
     auto it = fboTargets().find(fbo);
     if (it == fboTargets().end()) return;
-    for (GLuint t : it->second) dirtyTargets().insert(t);
+    for (GLuint t : it->second) {
+        auto st = texStates().find(t);
+        if (st == texStates().end() || !st->second.mipFailed) dirtyTargets().insert(t);
+    }
 }
 
 // End of frame (render thread, before the swap): generate mipmaps for drawn-into textures.
@@ -979,13 +984,27 @@ void texReplaceFlushMips() {
     glActiveTexture(GL_TEXTURE0);
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous);
     while (glGetError() != GL_NO_ERROR) {}
-    static std::atomic<bool> announced{false};
     for (GLuint t : todo) {
         if (!glIsTexture(t)) continue;
         glBindTexture(GL_TEXTURE_2D, t);
-        if (!announced.load()) LOGI("generating mipmaps for rendered texture %u...", t);
+        GLint oldFilter = GL_LINEAR;
+        glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &oldFilter);
+        while (glGetError() != GL_NO_ERROR) {}  // judge this texture by its own errors only
         generateMips(GL_TEXTURE_2D);
-        if (glGetError() != GL_NO_ERROR) continue;  // e.g. single-level immutable storage: left alone
+        if (GLenum err = glGetError()) {
+            while (glGetError() != GL_NO_ERROR) {}
+            // Without a chain a mipmap filter would make the texture incomplete (black).
+            if (!hasAutoMip(t)) glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, oldFilter);
+            while (glGetError() != GL_NO_ERROR) {}
+            std::lock_guard<std::mutex> g(gLock);
+            TexState &st = texStates()[t];
+            st.mipFailed = true;
+            static int logs = 0;
+            if (logs++ < 20)
+                LOGI("no mipmaps on rendered texture %u (%dx%d format 0x%x): error 0x%x, not retried", t, st.width,
+                     st.height, st.internal, err);
+            continue;
+        }
         bool first;
         {
             std::lock_guard<std::mutex> g(gLock);
@@ -994,7 +1013,6 @@ void texReplaceFlushMips() {
             st.autoMip = true;
         }
         if (first) {
-            announced = true;
             int n = ++gRtMipRegens;
             if (n <= 5 || n == 50 || n == 500) LOGI("mipmaps on rendered texture %u (%d textures so far)", t, n);
         }

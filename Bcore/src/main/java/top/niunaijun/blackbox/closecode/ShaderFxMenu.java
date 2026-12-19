@@ -222,38 +222,50 @@ final class ShaderFxMenu {
         LinearLayout fx = card(root, "Effects");
         toggle(fx, "Effects", null, ShaderFxNative.isEnabled(), on -> {
             ShaderFxFiles.setConfig("enabled", on ? "1" : "0");
-            ShaderFxNative.reload();
+            ShaderFxNative.reloadSettings();
         });
         List<String> presets = new ArrayList<>(Arrays.asList(ShaderFxNative.presets().split("\n")));
         presets.remove("");
         choice(fx, "Preset", presets, preset, name -> {
             ShaderFxFiles.setConfig("preset", name);
-            ShaderFxNative.reload();
+            ShaderFxNative.reloadSettings();
             rebuild();
         });
         choice(fx, "Frame rate", Arrays.asList("30", "45", "60", "90", "120"), get(cfg, "target_fps", "60"), v -> {
             ShaderFxFiles.setConfig("target_fps", v);
-            ShaderFxNative.reload();
+            ShaderFxNative.reloadSettings();
         });
 
         LinearLayout img = card(root, "Image");
-        toggle(img, "Smooth edges", "FXAA", !"0".equals(cfg.get("fxaa")), on -> {
+        boolean enhanced = "enhanced".equals(preset);
+        if (enhanced) note(img, "SMAA smooths edges while preserving fine details. Choose FXAA for a lighter effect.");
+        toggle(img, "Smooth edges", enhanced ? "Uses the method selected below" : "FXAA", !"0".equals(cfg.get("fxaa")), on -> {
             ShaderFxFiles.setConfig("fxaa", on ? "1" : "0");
-            ShaderFxNative.reload();
+            ShaderFxNative.reloadSettings();
         });
+        if (enhanced) {
+            choice(img, "Edge smoothing method", Arrays.asList("SMAA", "FXAA"),
+                    "0".equals(cfg.get("enhanced_smaa")) ? "FXAA" : "SMAA",
+                    v -> setLive("enhanced_smaa", "SMAA".equals(v)));
+        }
         boolean bloom = "1".equals(cfg.get("bloom"));
         toggle(img, "Bloom", null, bloom, on -> {
             ShaderFxFiles.setConfig("bloom", on ? "1" : "0");
-            ShaderFxNative.reload();
+            ShaderFxNative.reloadSettings();
             rebuild();  // shows / hides its threshold
         });
         if (bloom) {
             slider(img, "Bloom threshold", 0.3f, 1.0f, parse(cfg.get("bloom_threshold"), 0.72f), 2, "", true,
                     v -> ShaderFxFiles.setConfig("bloom_threshold", ShaderFxFiles.formatFloat(v)));
         }
-        toggle(img, "Depth effects", "Shadows, depth of field, haze", "1".equals(cfg.get("depth_effects")), on -> {
+        toggle(img, "Depth effects", enhanced ? "Contact shadows and haze" : "Shadows, depth of field, haze", "1".equals(cfg.get("depth_effects")), on -> {
             ShaderFxFiles.setConfig("depth_effects", on ? "1" : "0");
-            ShaderFxNative.reload();
+            ShaderFxNative.reloadSettings();
+        });
+        toggle(img, "Zone fog correction", "Same fog on rocks, cliffs and ground in bright zones. Requires Depth effects and HUD exclusion.",
+                !"0".equals(cfg.get("zone_fog_fix")), on -> {
+            ShaderFxFiles.setConfig("zone_fog_fix", on ? "1" : "0");
+            ShaderFxNative.reloadSettings();
         });
         List<String> luts = new ArrayList<>();
         luts.add("none");
@@ -261,7 +273,7 @@ final class ShaderFxMenu {
         String lut = get(cfg, "lut", "");
         choice(img, "Colour grading", luts, lut.isEmpty() ? "none" : lut, name -> {
             ShaderFxFiles.setConfig("lut", "none".equals(name) ? "" : name);
-            ShaderFxNative.reload();
+            ShaderFxNative.reloadSettings();
             rebuild();
         });
         if (!lut.isEmpty()) {
@@ -290,9 +302,12 @@ final class ShaderFxMenu {
             for (ShaderFxFiles.Param p : params) {
                 float[] range = range(p.name, p.value);
                 slider(tune, pretty(p.name), range[0], range[1], p.value, "FOG_DENSITY".equals(p.name) ? 3 : 2, "",
-                        true, v -> ShaderFxFiles.setParam(preset, p.name, v));
+                        false, v -> {
+                            ShaderFxFiles.setParam(preset, p.name, v);
+                            ShaderFxNative.reload();
+                        });
             }
-            button(tune, "Reset " + preset, v -> {
+            button(tune, "Reset " + (enhanced ? "Enhanced" : preset), v -> {
                 ShaderFxNative.resetPreset(preset);
                 rebuild();
             });
@@ -366,7 +381,7 @@ final class ShaderFxMenu {
         r.addView(gear, glp);
         r.addView(switchView(defaultOn ? !"0".equals(cfg.get(key)) : "1".equals(cfg.get(key)), on -> {
             ShaderFxFiles.setConfig(key, on ? "1" : "0");
-            ShaderFxNative.reload();
+            ShaderFxNative.reloadSettings();
         }));
         r.setPadding(0, dp(12), 0, dp(12));
     }
@@ -405,7 +420,7 @@ final class ShaderFxMenu {
         choice(m, "Show", Arrays.asList("Damage", "Healing"), "healing".equals(cfg.get("addon_meter_mode")) ? "Healing" : "Damage",
                 v -> {
                     ShaderFxFiles.setConfig("addon_meter_mode", "Healing".equals(v) ? "healing" : "damage");
-                    ShaderFxNative.reload();
+                    ShaderFxNative.reloadSettings();
                 });
         sizeSlider(m, "addon_meter_scale", cfg);
         LinearLayout c = card(root, null);
@@ -537,6 +552,7 @@ final class ShaderFxMenu {
         });
 
         LinearLayout c = card(root, "Panel");
+        note(c, "Tap Next to cycle through pages. Pause and reset affect only the current page.");
         sizeSlider(c, "addon_timer_scale", cfg);
         button(c, "Move it back to the start position", v -> {
             ShaderFxFiles.setConfig("addon_timer_x", "0.7");
@@ -699,7 +715,7 @@ final class ShaderFxMenu {
 
     private void setLive(String key, boolean on) {
         ShaderFxFiles.setConfig(key, on ? "1" : "0");
-        ShaderFxNative.reload();
+        ShaderFxNative.reloadSettings();
     }
 
     // "Effects shown  1225 of 1569  ›"
@@ -1129,7 +1145,7 @@ final class ShaderFxMenu {
         LinearLayout chips = new LinearLayout(activity);
         List<TextView> views = new ArrayList<>();
         for (String o : options) {
-            TextView c = chip(o.endsWith(".cube") ? pretty(o.substring(0, o.length() - 5).toUpperCase(Locale.ROOT)) : o,
+            TextView c = chip("enhanced".equals(o) ? "Enhanced" : o.endsWith(".cube") ? pretty(o.substring(0, o.length() - 5).toUpperCase(Locale.ROOT)) : o,
                     o.equals(selected));
             views.add(c);
             c.setOnClickListener(v -> {
@@ -1176,7 +1192,7 @@ final class ShaderFxMenu {
                 if (now - lastWrite >= WRITE_INTERVAL_MS) {
                     lastWrite = now;
                     l.on(current);
-                    if (reload) ShaderFxNative.reload();
+                    if (reload) ShaderFxNative.reloadSettings();
                 }
             }
 
@@ -1185,7 +1201,7 @@ final class ShaderFxMenu {
             @Override
             public void onStopTrackingTouch(SeekBar s) {
                 l.on(current);
-                if (reload) ShaderFxNative.reload();
+                if (reload) ShaderFxNative.reloadSettings();
             }
         });
         r.addView(bar, matchWrap(0, 0));

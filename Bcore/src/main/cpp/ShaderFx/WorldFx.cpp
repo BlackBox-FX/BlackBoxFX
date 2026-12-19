@@ -64,6 +64,7 @@ struct Api {
     void *(*type_get_object)(const void *) = nullptr;
     void *(*object_get_class)(void *) = nullptr;
     void *(*object_new)(void *) = nullptr;
+    void *(*gchandle_new)(void *, bool) = nullptr;
     int32_t (*class_value_size)(void *, uint32_t *) = nullptr;
 };
 Api gA;
@@ -111,6 +112,7 @@ bool loadApi(void *h) {
     load(h, "il2cpp_type_get_object", gA.type_get_object);
     load(h, "il2cpp_object_get_class", gA.object_get_class);
     load(h, "il2cpp_object_new", gA.object_new);
+    load(h, "il2cpp_gchandle_new", gA.gchandle_new);
     load(h, "il2cpp_class_value_size", gA.class_value_size);
     return ok;
 }
@@ -410,7 +412,8 @@ void applyTerrain() {
     void *cam = oAtmoCam ? at<void *>(a, oAtmoCam) : nullptr;
     float farBefore = cameraFar(cam);
     // the camera's far plane is what actually cuts the scenery off; the range fields are held per frame
-    if (!cam || farBefore < 0 || farBefore >= want - 1.0f) return;
+    // Safety net only: the range is raised at its source (my_RegionSetup), so the game applies it itself.
+    if (!cam || farBefore < 0 || farBefore >= want * 0.95f) return;
     // Once per camera: the game's own UpdateDistances with a slider value past its max, so fog and
     // the other distance-driven effects are pushed out too (measured: 2.85 -> far plane 400 m).
     // It also resets the scenery range fields, which holdScenery() puts back every frame.
@@ -432,7 +435,7 @@ void applyTerrain() {
         gA.runtime_invoke(mSetFar, cam, fargs, &exc);
     }
     static int logs = 0;
-    if (logs++ < 6)
+    if (logs++ < 40)
         LOGI("world: scenery distance %.0f -> %.0f m (camera far plane %.0f -> %.0f m)", cur, at<float>(a, oAtmoDraw),
              farBefore, cameraFar(cam));
 }
@@ -473,6 +476,46 @@ void holdScenery() {
     if (at<float>(a, oAtmoDraw) < want) { at<float>(a, oAtmoDraw) = want; gSceneryResets++; }
     if (oAtmoBuild && at<float>(a, oAtmoBuild) < want) at<float>(a, oAtmoBuild) = want;
     if (oAtmoDetail && at<float>(a, oAtmoDetail) < want) at<float>(a, oAtmoDetail) = want;
+}
+
+// ---- the scenery range at its source ----------------------------------------------------------
+// Every zone area has an AtmosphericRegion asset with its own drawDistance (z2_snow: 150 m).
+// SetupValuesForScene turns it into m_farClipDistance when the zone loads, and ApplyBlend copies that
+// to the camera whenever the area blend changes. Raise it here and the game itself keeps our range.
+void (*orig_RegionSetup)(void *, float, const void *) = nullptr;
+void (*orig_AtmoUpdate)(void *, const void *) = nullptr;
+size_t oRegionFar = 0;
+
+void my_RegionSetup(void *region, float setting, const void *method) {
+    orig_RegionSetup(region, setting, method);
+    const float want = config().worldTerrainDistance.load();
+    if (!region || !oRegionFar || !config().worldTweaks || want <= 0) return;
+    float &farClip = at<float>(region, oRegionFar);
+    if (!(farClip < want)) return;
+    static int logs = 0;
+    if (logs++ < 20) LOGI("world: area range %.0f -> %.0f m at its source", farClip, want);
+    farClip = want;
+}
+
+// ApplyBlend also caps m_drawDistance at 230 m (compiled in). Put it back in the same call, so nothing
+// reads the capped value in between.
+void my_AtmoUpdate(void *self, const void *method) {
+    orig_AtmoUpdate(self, method);
+    holdScenery();
+}
+
+void hookSceneryRange() {
+    void *region = findClass("AtmosphericRegion"), *atmo = findClass("AtmosphericManager");
+    oRegionFar = instOff(region, "m_farClipDistance");
+    auto codeOf = [](void *k, const char *name, int params) {
+        const void *m = k ? findMethod(k, name, params) : nullptr;
+        return m ? *reinterpret_cast<void *const *>(m) : nullptr;
+    };
+    void *setup = codeOf(region, "SetupValuesForScene", 1), *update = codeOf(atmo, "Update", 0);
+    bool a = setup && oRegionFar && hookFunction(setup, (void *) my_RegionSetup, (void **) &orig_RegionSetup,
+                                                 "AtmosphericRegion.SetupValuesForScene");
+    bool b = update && hookFunction(update, (void *) my_AtmoUpdate, (void **) &orig_AtmoUpdate, "AtmosphericManager.Update");
+    LOGI("world: scenery range at its source %s (field %zx), range cap %s", a ? "ok" : "FAILED", oRegionFar, b ? "ok" : "FAILED");
 }
 
 // Every float / int field of the AtmosphericManager instance (terrain range, fog), for tuning.
@@ -1140,8 +1183,8 @@ void hookDamage() {
 // NetworkManager.HandleMessage. Those are sent for every fight in the zone, so this is exact.
 // How close others are to taking it is an estimate: each player's damage on each monster x the level
 // factor, corrected every time the server announces a switch (the new target must have passed
-// 1.1 x the old one). If the server sends its real threat list (private opcode 31003: monster name,
-// then name / threat / flags rows), those numbers are used instead while they're fresh.
+// 1.1 x the old one).
+// Name-only threat lists cannot identify individual spawns. Use ID-based attack states only.
 // The game still gets every message untouched: this only reads.
 size_t gNbData = 0x10, gNbBitLen = 0x18, gNbReadPos = 0x1c;  // Lidgren NetBuffer, looked up by name
 
@@ -1194,13 +1237,6 @@ struct MsgReader {
         return 0;
     }
     int32_t vari() { uint32_t v = varu(); return (int32_t) ((v >> 1) ^ (uint32_t) -(int32_t) (v & 1)); }
-    std::string str() {
-        uint32_t n = varu();
-        if (!ok || n > 512 || p + n > end) { ok = false; return ""; }
-        std::string s(reinterpret_cast<const char *>(b + p), n);
-        p += n;
-        return s;
-    }
 };
 
 struct MobAggro {
@@ -1208,15 +1244,11 @@ struct MobAggro {
     std::map<int, double> threat;    // player id -> estimated threat
     double touched = 0;              // last hit / announcement involving it
     int lostFrom = -1;               // who it just stopped attacking (a switch if a start follows soon)
-    double lostAt = 0;
+    double lostAt = 0, inactiveSince = 0;
 };
 std::mutex gAggroLock;
 std::map<int, MobAggro> gAggro;          // monster server id -> state
 std::map<int, int> gMobLevels, gPlayerLevels;
-struct RealRow { std::string name; int threat; bool target, you; };
-std::vector<RealRow> gRealRows;          // the server's threat list (31003), if it sends one
-std::string gRealMob;                    // ... and the monster it's for (by name)
-double gRealAt = 0;
 int gSwitches = 0, gSwitchPredicted = 0, gSwitchWarned = 0;
 double gAccuracyWritten = 0;
 int gAccuracyLast = -1;
@@ -1246,6 +1278,7 @@ void aggroAttackState(MsgReader &r) {
     double now = nowSec();
     std::lock_guard<std::mutex> l(gAggroLock);
     MobAggro &m = gAggro[attacker];
+    if (m.lostFrom >= 0 && now - m.lostAt >= 2.0) m = MobAggro{};
     m.touched = now;
     if (start) {
         if (defender < 0) return;
@@ -1259,29 +1292,6 @@ void aggroAttackState(MsgReader &r) {
     }
 }
 
-void aggroThreatList(MsgReader &r) {
-    std::vector<RealRow> rows;
-    std::string mob;
-    if (r.byte() == 1) {
-        mob = r.str();
-        int n = r.vari();
-        for (int i = 0; i < n && i < 20 && r.ok; i++) {
-            RealRow row;
-            row.name = r.str();
-            row.threat = r.vari();
-            int fl = r.byte();
-            row.target = (fl & 1) != 0;
-            row.you = (fl & 2) != 0;
-            rows.push_back(row);
-        }
-    }
-    if (!r.ok) return;
-    std::lock_guard<std::mutex> l(gAggroLock);
-    gRealRows.swap(rows);
-    gRealMob = mob;
-    gRealAt = nowSec();
-}
-
 void (*orig_HandleMessage)(void *, void *, const void *) = nullptr;
 void my_HandleMessage(void *self, void *msg, const void *m) {
     if (config().addonAggro) {
@@ -1291,7 +1301,6 @@ void my_HandleMessage(void *self, void *msg, const void *m) {
             if (env == 1) for (int i = 0; i < 4; i++) r.byte();  // session id
             uint32_t op = (env == 0 || env == 1) ? r.varu() : 0;
             if (r.ok && op == 16004) aggroAttackState(r);
-            else if (r.ok && op == 31003) aggroThreatList(r);
         }
     }
     orig_HandleMessage(self, msg, m);
@@ -1308,6 +1317,7 @@ void aggroDamage(void *rep) {
     auto pl = gPlayerLevels.find(player);
     auto ml = gMobLevels.find(mob);
     MobAggro &m = gAggro[mob];
+    if (m.lostFrom >= 0 && nowSec() - m.lostAt >= 2.0) m = MobAggro{};
     m.threat[player] += dmg * aggroFactor(pl == gPlayerLevels.end() ? 0 : pl->second, ml == gMobLevels.end() ? 0 : ml->second);
     m.touched = nowSec();
 }
@@ -1324,24 +1334,66 @@ void hookAggro() {
 // 1 = not on them but within 10% of pulling it, 0 = nothing; plus how many monsters are on them.
 struct AggroState { int state = 0, count = 0; };
 
-std::map<int, AggroState> aggroStates(void *g) {
+// Main thread only. Keep lifecycle maintenance independent of which panels are visible.
+void maintainAggro(void *g, void *pl) {
+    static void *previous = nullptr;
+    static int lastZone = 0, lastId = 0;
+    static double next = 0;
+    void *data = pl && gAd.cData ? at<void *>(pl, gAd.cData) : nullptr;
+    int zone = data && gAd.dZone ? at<int32_t>(data, gAd.dZone) : 0;
+    int id = data && gAd.dServerId ? at<int32_t>(data, gAd.dServerId) : 0;
     double now = nowSec();
-    // levels for the level factor: monsters and players nearby
-    std::map<int, int> mobLv, plLv;
-    if (void *list = gAd.gMobs ? at<void *>(g, gAd.gMobs) : nullptr)
-        for (int i = 0, n = listCount(list); i < n && i < 1000; i++)
-            if (void *e = listItem(list, i)) mobLv[at<int32_t>(e, gAd.nId)] = at<int32_t>(e, gAd.nLevel);
-    if (void *pcs = gAd.gPcs ? at<void *>(g, gAd.gPcs) : nullptr)
-        for (int i = 0, n = listCount(pcs); i < n && i < 1000; i++)
-            if (void *pc = listItem(pcs, i))
-                if (gAd.pId && gAd.pLevel) plLv[at<int32_t>(pc, gAd.pId)] = at<int32_t>(pc, gAd.pLevel);
-    std::map<int, AggroState> out;
+    if ((!pl && !config().addonAggro) || (previous && (previous != pl || zone != lastZone || id != lastId))) {
+        std::lock_guard<std::mutex> l(gAggroLock);
+        gAggro.clear();
+        gPlayerLevels.clear();
+        gMobLevels.clear();
+        next = 0;
+    }
+    previous = pl;
+    lastZone = zone;
+    lastId = id;
+    if (now < next) return;
+    next = now + 0.25;
+    std::map<int, int> mobs, players;
+    std::set<int> idle;
+    void *list = pl && gAd.gMobs && gAd.nId ? at<void *>(g, gAd.gMobs) : nullptr;
+    if (list) {
+        for (int i = 0, n = listCount(list); i < n && i < 1500; ++i) {
+            void *e = listItem(list, i);
+            if (!e) continue;
+            int key = at<int32_t>(e, gAd.nId);
+            mobs[key] = gAd.nLevel ? at<int32_t>(e, gAd.nLevel) : 0;
+            if ((gAd.nCombat && !at<bool>(e, gAd.nCombat)) ||
+                (gAd.nCurHp && gAd.nMaxHp && at<int32_t>(e, gAd.nMaxHp) > 0 && at<int32_t>(e, gAd.nCurHp) <= 0))
+                idle.insert(key);
+        }
+    }
+    if (void *pcs = pl && gAd.gPcs && gAd.pId && gAd.pLevel ? at<void *>(g, gAd.gPcs) : nullptr)
+        for (int i = 0, n = listCount(pcs); i < n && i < 1000; ++i)
+            if (void *pc = listItem(pcs, i)) players[at<int32_t>(pc, gAd.pId)] = at<int32_t>(pc, gAd.pLevel);
     std::lock_guard<std::mutex> l(gAggroLock);
-    gMobLevels.swap(mobLv);
-    for (auto &kv : plLv) gPlayerLevels[kv.first] = kv.second;
+    gMobLevels.swap(mobs);
+    gPlayerLevels.swap(players);
     for (auto it = gAggro.begin(); it != gAggro.end();) {
-        MobAggro &m = it->second;
-        if (now - m.touched > 90 && m.target < 0) { it = gAggro.erase(it); continue; }  // fight over
+        auto &m = it->second;
+        bool inactive = !pl || (list && ((listCount(list) <= 1500 && !gMobLevels.count(it->first)) || idle.count(it->first)));
+        if (!inactive) m.inactiveSince = 0;
+        else if (!m.inactiveSince) m.inactiveSince = now;
+        if ((inactive && now - m.inactiveSince >= 2.0 && now - m.touched >= 2.0) ||
+            (m.lostFrom >= 0 && now - m.lostAt >= 2.0) ||
+            ((!list || m.target < 0) && now - m.touched > 90))
+            it = gAggro.erase(it);
+        else ++it;
+    }
+}
+
+std::map<int, AggroState> aggroStates() {
+    double now = nowSec();
+    std::map<int, AggroState> out;
+    std::unique_lock<std::mutex> l(gAggroLock);
+    for (auto &entry : gAggro) {
+        auto &m = entry.second;
         if (m.target >= 0) {
             double h = std::max(1.0, m.threat[m.target]), top = 0;
             for (auto &t : m.threat) {
@@ -1353,7 +1405,6 @@ std::map<int, AggroState> aggroStates(void *g) {
             s.state = std::max(s.state, top >= 0.9 * 1.1 * h ? 2 : 3);
             s.count++;
         }
-        ++it;
     }
     // accuracy log: how many announced switches the estimate saw coming
     if (config().debugFiles && gSwitches != gAccuracyLast && now - gAccuracyWritten > 30) {
@@ -1364,45 +1415,16 @@ std::map<int, AggroState> aggroStates(void *g) {
                                "warned (yellow or better first) %d (%.0f%%)\n", gSwitches, gSwitchPredicted,
                  gSwitches ? 100.0 * gSwitchPredicted / gSwitches : 0.0, gSwitchWarned,
                  gSwitches ? 100.0 * gSwitchWarned / gSwitches : 0.0);
+        l.unlock();
         writeFile(path("aggro_accuracy.txt"), b);
-    }
-    return out;
-}
-
-// the server's real list, by name, while fresh: name -> state
-std::map<std::string, int> aggroRealByName() {
-    std::map<std::string, int> out;
-    std::lock_guard<std::mutex> l(gAggroLock);
-    if (gRealRows.empty() || nowSec() - gRealAt > 1.5) return out;
-    double h = 0;
-    for (auto &r : gRealRows) if (r.target) h = std::max(1, r.threat);
-    if (h <= 0) return out;
-    double top = 0;
-    for (auto &r : gRealRows) if (!r.target) top = std::max(top, (double) r.threat);
-    for (auto &r : gRealRows) {
-        if (r.target) out[r.name] = top >= 0.9 * 1.1 * h ? 2 : 3;
-        else if (r.threat >= 0.9 * 1.1 * h) out[r.name] = 1;
     }
     return out;
 }
 
 // One monster, seen from you (for its nameplate): 3 it's on you, 2 on you but someone is close to
 // taking it, 1 on someone else but you're close to pulling it, 4 on someone else, 0 not fighting.
-int aggroForMe(int mobId, const std::string &mobName, int myId) {
+int aggroForMe(int mobId, int myId) {
     std::lock_guard<std::mutex> l(gAggroLock);
-    if (!gRealRows.empty() && nowSec() - gRealAt < 1.5 && mobName == gRealMob) {  // the server's own numbers
-        double h = 0, mine = 0, other = 0;
-        bool onMe = false;
-        for (auto &r : gRealRows) {
-            if (r.target) { h = std::max(1, r.threat); onMe = r.you; }
-            if (r.you) mine = r.threat;
-            else if (!r.target) other = std::max(other, (double) r.threat);
-        }
-        if (h > 0) {
-            if (onMe) return other >= 0.9 * 1.1 * h ? 2 : 3;
-            return mine >= 0.9 * 1.1 * h ? 1 : 4;
-        }
-    }
     auto it = gAggro.find(mobId);
     if (it == gAggro.end() || it->second.target < 0) return 0;
     MobAggro &m = it->second;
@@ -1417,14 +1439,10 @@ int aggroForMe(int mobId, const std::string &mobName, int myId) {
 }
 
 // "T|state|count" after a party / raid frame's "R" line
-void appendAggro(std::string &out, const std::map<int, AggroState> &st, const std::map<std::string, int> &real, int id,
-                 const std::string &name) {
-    AggroState s;
+void appendAggro(std::string &out, const std::map<int, AggroState> &st, int id) {
     auto it = st.find(id);
-    if (it != st.end()) s = it->second;
-    auto rn = real.find(name);
-    if (rn != real.end() && rn->second < 3) s.state = std::max(s.state == 3 ? 2 : s.state, rn->second);
-    else if (rn != real.end()) s.state = std::max(s.state, 3);
+    if (it == st.end()) return;
+    const auto &s = it->second;
     if (!s.state && !s.count) return;
     char b[32];
     snprintf(b, sizeof(b), "T|%d|%d\n", s.state, s.count);
@@ -1529,6 +1547,25 @@ void restoreGameLabels(void *g, const std::set<void *> &keep) {
     }
 }
 
+// Reuse the projection already read for labels, even when the fog effect
+// runs on a different thread. No managed pointers leave the Unity thread.
+static bool projectionRead=false;
+static void publishCamera(const Mat &p) {
+    auto clip=perspectiveClip(p.m);
+    if (!clip.nearZ) return;
+    std::lock_guard<std::mutex> guard(cameraLock);
+    sceneCamera={clip,nowSec()};
+    projectionRead=true;
+}
+static void readCameraWithoutLabels() {
+    static size_t off=instOff(gKG,"m_gameCamera");
+    static const void *getter=findMethod(findClassIn("UnityEngine.CoreModule.dll","UnityEngine","Camera"),
+                                         "get_projectionMatrix",0);
+    void *g=staticObj(fGInst);
+    void *cam=g && off ? at<void *>(g,off) : nullptr;
+    Mat p;
+    if (getter && cam && matrixOf(getter,cam,p)) publishCamera(p);
+}
 void buildPlates(void *g) {
     lookAddons();
     std::string out;
@@ -1547,6 +1584,7 @@ void buildPlates(void *g) {
         out = uiOpen ? "U|1\n" : "";
         return finish();
     }
+    if (zoneFogActive) publishCamera(P);
     float mePos[3] = {0, 0, 0};
     const float *me = nullptr;
     if (void *pl = gAd.gPlayer ? at<void *>(g, gAd.gPlayer) : nullptr) {
@@ -1559,10 +1597,9 @@ void buildPlates(void *g) {
     // your target: your character's own m_characterTarget (CGame._currentTarget as a fallback)
     void *player = gAd.gPlayer ? at<void *>(g, gAd.gPlayer) : nullptr;
     int myId = -1;  // for the aggro colours: your character's server id
-    if (config().addonAggro && player) {
+    if (config().aggroPlates && player) {
         void *myData = gAd.cData ? at<void *>(player, gAd.cData) : nullptr;
         if (myData && gAd.dServerId) myId = (int) at<uint32_t>(myData, gAd.dServerId);
-        aggroStates(g);  // keeps the fight list and levels current, even with no party frames
     }
     void *target = (player && gAd.cTarget) ? at<void *>(player, gAd.cTarget) : nullptr;
     if (!target && gAd.gTarget) target = at<void *>(g, gAd.gTarget);
@@ -1711,8 +1748,8 @@ void buildPlates(void *g) {
                      (int) (e == targetBasic || (built && built == target)), name.c_str());  // mobs: no class
             (void) opinion;
             out += buf;
-            if (enemy && config().addonAggro) {  // "Q|state": is this monster on you?
-                int st = aggroForMe(gAd.nId ? at<int32_t>(e, gAd.nId) : -1, name, myId);
+            if (enemy && config().aggroPlates && myId >= 0 && gAd.nId) {  // "Q|state": is this monster on you?
+                int st = aggroForMe(at<int32_t>(e, gAd.nId), myId);
                 if (st) {
                     snprintf(buf, sizeof(buf), "Q|%d\n", st);
                     out += buf;
@@ -1805,14 +1842,8 @@ void buildParty(void *g) {
     int members = listCount(party);
     char buf[320];
     std::map<int, AggroState> aggro;
-    std::map<std::string, int> aggroReal;
-    if (config().addonAggro) {
-        aggro = aggroStates(g);
-        aggroReal = aggroRealByName();
-    }
-    auto addAggro = [&](int id, const std::string &name) {
-        if (config().addonAggro) appendAggro(out, aggro, aggroReal, id, name);
-    };
+    if (config().aggroParty) aggro = aggroStates();
+    auto addAggro = [&](int id) { appendAggro(out, aggro, id); };
     if (pl && (members > 0 || config().addonPartySolo)) {  // you first
         void *det = (myData && gAd.dDetails) ? at<void *>(myData, gAd.dDetails) : nullptr;
         int hp = det && gAd.hHealth ? at<int32_t>(det, gAd.hHealth) : 0, mhp = det && gAd.hMaxHealth ? at<int32_t>(det, gAd.hMaxHealth) : 0;
@@ -1822,7 +1853,7 @@ void buildParty(void *g) {
                  mhp > 0 ? std::min(1.0f, (float) hp / mhp) : -1.0f, men > 0 ? std::min(1.0f, (float) en / men) : -1.0f,
                  gAd.cCombat ? (int) at<bool>(pl, gAd.cCombat) : 0, myName.c_str());
         out += buf;
-        addAggro((int) myId, myName);
+        addAggro((int) myId);
         if (gAd.cEffects) appendPlayerEffects(at<void *>(pl, gAd.cEffects), pl, out, 'B');
     }
     float me[3] = {0, 0, 0};
@@ -1882,7 +1913,7 @@ void buildParty(void *g) {
                      gAd.pLevel ? at<int32_t>(pc, gAd.pLevel) : 0, hp, (int) (d2 <= range * range),
                      gAd.pCombat ? (int) at<bool>(pc, gAd.pCombat) : 0, gAd.pId ? at<int32_t>(pc, gAd.pId) : -1, name.c_str());
             out += buf;
-            addAggro(gAd.pId ? at<int32_t>(pc, gAd.pId) : -1, name);
+            addAggro(gAd.pId ? at<int32_t>(pc, gAd.pId) : -1);
             if (gAd.pEffects) appendPlayerEffects(at<void *>(pc, gAd.pEffects), pc, out, 'B');
         }
         std::lock_guard<std::mutex> l(gSnapLock);
@@ -1908,7 +1939,7 @@ void buildParty(void *g) {
                  classTypeName(gAd.pClass ? at<int32_t>(m, gAd.pClass) : -1).c_str(), gAd.sLevel ? at<int32_t>(m, gAd.sLevel) : 0,
                  hp, (int) inRange, (pc && gAd.pCombat) ? (int) at<bool>(pc, gAd.pCombat) : 0, id, name.c_str());
         out += buf;
-        addAggro(id, name);
+        addAggro(id);
         if (pc && gAd.pEffects) appendPlayerEffects(at<void *>(pc, gAd.pEffects), pc, out, 'B');
     }
     std::lock_guard<std::mutex> l(gSnapLock);
@@ -2509,9 +2540,18 @@ void addonsOnMainThread() {
     void *g = staticObj(fGInst);
     if ((!config().addonNameplates || !config().addonHideGameNames) && !gHiddenLabels.empty())
         restoreGameLabels(g, {});  // plates (or hiding) turned off: the game's names come back
+    static bool tracking = false;
+    if (tracking && !config().addonAggro) {
+        maintainAggro(nullptr, nullptr);
+        tracking = false;
+    }
     if (!config().addonNameplates && !config().addonMeter && !config().addonParty && !config().addonTimer) return;
     lookAddons();
     void *pl = (g && gAd.gPlayer) ? at<void *>(g, gAd.gPlayer) : nullptr;
+    if (config().addonAggro) {
+        maintainAggro(g, pl);
+        tracking = true;
+    }
     gAddonInWorld = pl != nullptr;
     gAddonInCombat = pl && gAd.cCombat && at<bool>(pl, gAd.cCombat);
     gNetClock = -1;  // the game's network clock, once per frame
@@ -2555,6 +2595,143 @@ void addonsOnMainThread() {
 std::atomic<bool> gReadyForTicks{false};
 
 void (*orig_CtrlUpdate)(void *, const void *) = nullptr;
+// Read only on the Unity thread. Never change RenderSettings or game materials.
+template<class T> bool fogValue(const void *method, T &v) {
+    void *obj = invoke(method, nullptr);
+    if (!obj) return false;
+    memcpy(&v, gA.object_unbox(obj), sizeof(T));
+    return true;
+}
+
+ZoneFog readZoneFog() {
+    ZoneFog f;
+    static void *atmo = findClass("AtmosphericManager");
+    static void *instance = staticField(atmo, "s_instance");
+    static size_t depth = instOff(atmo, "useDepthFog"), color = instOff(atmo, "m_fogColor");
+    static size_t distance = instOff(atmo, "m_drawDistance"), player = instOff(gKG, "m_thePlayer");
+    void *a = staticObj(instance), *g = staticObj(fGInst);
+    if (!a || !g || !player || !at<void *>(g,player)) return f;
+    f.regionOwner=reinterpret_cast<uintptr_t>(a);
+    static void *rs = findClassIn("UnityEngine.CoreModule.dll", "UnityEngine", "RenderSettings");
+    static const void *enabled = findMethod(rs,"get_fog",0), *mode = findMethod(rs,"get_fogMode",0),
+        *start = findMethod(rs,"get_fogStartDistance",0), *end = findMethod(rs,"get_fogEndDistance",0),
+        *density = findMethod(rs,"get_fogDensity",0), *tint = findMethod(rs,"get_fogColor",0);
+    bool on = false;
+    bool known = fogValue(enabled,on);
+    bool custom = depth && at<bool>(a,depth);
+    if (known && !on && !custom) return f;
+    int m = 0;
+    if (on && fogValue(mode,m)) {
+        if (m == 1 && fogValue(start,f.start) && fogValue(end,f.end) &&
+            std::isfinite(f.start) && std::isfinite(f.end) && f.end > f.start+0.1f) f.mode=1;
+        if ((m==2 || m==3) && fogValue(density,f.density) && f.density>0 && f.density<=1) f.mode=m;
+    }
+    if (!(on && fogValue(tint,f.rgb))) {
+        if (!color) return {};
+        memcpy(f.rgb, &at<float>(a,color), sizeof(f.rgb));
+    }
+    for (float v:f.rgb) if (!(v>=0 && v<=1)) return {};
+    if (!f.mode && (custom || on) && distance) {
+        // Height fog has no single distance curve. Use a conservative approximation.
+        float d = at<float>(a,distance);
+        if (d>12 && d<10000) {
+            f.mode=4;
+            f.start=std::min(24.f,d*.15f);
+            f.end=std::min(180.f,d*.8f);
+        }
+    }
+    // Stripped getters: require actual fog uniforms from a recent scene draw.
+    if (!known && !f.mode) f.mode=5;
+    return f;
+}
+
+void refreshZoneFog() {
+    ZoneFog f;
+    if (config().enabled && config().depthEffects && config().zoneFogFix && config().hudExclude)
+        f=readZoneFog();
+    f.expires=nowSec()+0.6;
+    std::lock_guard<std::mutex> guard(zoneFogMutex);
+    static double lastReport = 0;
+    if (f.mode!=zoneFog.mode || (config().stats && f.mode && f.expires-lastReport>5.0)) {
+        lastReport=f.expires;
+        LOGI("zone fog source %.0f, range %.1f..%.1f density %.4f RGB %.2f %.2f %.2f",
+             f.mode,f.start,f.end,f.density,f.rgb[0],f.rgb[1],f.rgb[2]);
+    }
+    zoneFog=f;
+    zoneFogActive=f.mode!=0;
+}
+
+// ---- Unity tells us when the world is drawn -------------------------------------------------------
+// Two command buffers on the game camera call onWorldCameraEvent on the render thread once per frame: before
+// the see-through things (early haze) and after everything (the effects). The menus and the dress-up screen have other cameras and keep the old detection.
+void attachRenderEvent() {
+    static bool looked = false, broken = false;
+    static const void *ctor = nullptr, *issue = nullptr, *add = nullptr, *count = nullptr;
+    static void *kBuffer = nullptr, *buffers[2] = {nullptr, nullptr}, *attachedTo = nullptr;
+    static size_t oCam = 0;
+    if (broken || !config().renderEvent || !config().hookDraws) return;
+    const char *core = "UnityEngine.CoreModule.dll";
+    if (!looked) {
+        looked = true;
+        void *kCam = findClassIn(core, "UnityEngine", "Camera");
+        kBuffer = findClassIn(core, "UnityEngine.Rendering", "CommandBuffer");
+        oCam = instOff(gKG, "m_gameCamera");
+        if (kBuffer) {
+            ctor = findMethod(kBuffer, ".ctor", 0);
+            issue = findMethod(kBuffer, "IssuePluginEvent", 2);
+        }
+        if (kCam) {
+            add = findMethod(kCam, "AddCommandBuffer", 2);
+            count = findMethod(kCam, "get_commandBufferCount", 0);
+        }
+        if (!ctor || !issue || !add || !count || !oCam || !gA.object_new || !gA.gchandle_new) {
+            LOGW("render event: not available (%d %d %d %d %zx), using the old HUD detection", !!ctor, !!issue, !!add,
+                 !!count, oCam);
+            broken = true;
+            return;
+        }
+    }
+    void *g = staticObj(fGInst);
+    void *cam = g ? at<void *>(g, oCam) : nullptr;
+    if (!cam || !alive(cam)) { attachedTo = nullptr; return; }
+    void *exc = nullptr;
+    void *boxed = gA.runtime_invoke(count, cam, nullptr, &exc);
+    if (exc || !boxed) return;
+    // Also re-attach when a new camera was created at the old one's address.
+    if (cam == attachedTo && *reinterpret_cast<int *>(gA.object_unbox(boxed)) > 0) return;
+    // UnityEngine.Rendering.CameraEvent: AfterEverything, BeforeForwardAlpha
+    static const int when[2] = {20, 16}, ids[2] = {kEventWorldDone, kEventOpaqueDone};
+    for (int i = 0; i < 2; i++) {
+        if (buffers[i]) continue;
+        void *b = gA.object_new(kBuffer);
+        if (b) gA.gchandle_new(b, false);  // keep it: nothing in the game refers to it
+        if (b) gA.runtime_invoke(ctor, b, nullptr, &exc);
+        void *callback = (void *) &onWorldCameraEvent;
+        int id = ids[i];
+        void *args[2] = {&callback, &id};
+        if (b && !exc) gA.runtime_invoke(issue, b, args, &exc);
+        if (!b || exc) {
+            LOGW("render event: could not build the command buffer, using the old HUD detection");
+            broken = true;
+            return;
+        }
+        buffers[i] = b;
+    }
+    for (int i = 0; i < 2 && !exc; i++) {
+        int event = when[i];
+        void *args[2] = {&event, buffers[i]};
+        gA.runtime_invoke(add, cam, args, &exc);
+    }
+    if (exc) {
+        LOGW("render event: AddCommandBuffer threw an exception, using the old HUD detection");
+        broken = true;
+        return;
+    }
+    attachedTo = cam;
+    static int logs = 0;
+    if (logs++ < 20) LOGI("render event: attached to the game camera");
+}
+
 void my_CtrlUpdate(void *self, const void *method) {
     orig_CtrlUpdate(self, method);
     worldTick();
@@ -2602,6 +2779,7 @@ void *worldThread(void *) {
     resolve();
     hookDamage();
     hookAggro();
+    if (config().worldTweaks) hookSceneryRange();
     gReadyForTicks = true;
     void *ctrl = findClass("CController");
     const void *upd = ctrl ? findMethod(ctrl, "Update", 0) : nullptr;
@@ -2621,10 +2799,18 @@ void *worldThread(void *) {
 void worldTick() {
     if (!gReadyForTicks.load()) return;
     static int frame = 0;
-    if (++frame % 120 == 0) applyOnMainThread();  // about every 2 s
+    // Sample independently of frame rate. A slow frame rate must not expire active fog.
+    static double nextFog=0;
+    double now=nowSec();
+    if (now>=nextFog) { refreshZoneFog(); nextFog=now+0.10; }
+    ++frame;
+    if (frame % 120 == 0) applyOnMainThread();  // about every 2 s
+    if (frame % 30 == 0) attachRenderEvent();
     holdScenery();                               // every frame: the game recomputes it
     if (config().worldTweaks) holdZoom();
+    projectionRead=false;
     addonsOnMainThread();
+    if (!projectionRead && zoneFogActive) readCameraWithoutLabels();
 }
 
 std::string addonsSnapshot() {

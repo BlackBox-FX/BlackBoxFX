@@ -149,7 +149,18 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
     private final RectF timerRect = new RectF(), timerPauseRect = new RectF(), timerResetRect = new RectF();
     private final List<RectF> timerRows = new ArrayList<>();
     private final List<Integer> timerIndex = new ArrayList<>();  // panel row -> timer in the full list
-    private int timerShown;
+    private int timerShown, timerPage, timerPages;
+    private final List<Integer> checkedTimers = new ArrayList<>();
+    private final RectF pageButton = new RectF();
+    private final android.graphics.Path iconPath = new android.graphics.Path();
+    private static final class TimerStyle {
+        long seconds = -1;
+        String label;
+        int color;
+        float y, height;
+        LinearGradient gradient;
+    }
+    private final List<TimerStyle> styles = new ArrayList<>();
     private static final int TIMER_PAUSED = 0xFFFFD54A, TIMER_IDLE = 0xFF2A2A2E, TIMER_DONE = 0xFF7A1F1C,
             TIMER_READY = 0xFFFF6B5E;
     private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -635,7 +646,7 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
         if (!aggroWarn) s = s == 2 ? 3 : s == 1 ? 4 : s;
         if (aggroTankMe) {
             if (s == 3) return PLATE_NOAGGRO;
-            if (s == 2 || s == 1) return PLATE_TANK_SLIP;
+            if (s == 2) return PLATE_TANK_SLIP;
             return PLATE_TANK_LOST;
         }
         if (s == 3 || s == 2) return PLATE_AGGRO;
@@ -899,17 +910,19 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
     // One row per timer, the whole row a button: tap to start / pause / resume (or start again
     // when done). The square at its right resets it. Toolbar: pause all (or resume all), reset all.
     private void drawTimers(Canvas c, int w, int h) {
-        List<ShaderFxTimers.Timer> all = ShaderFxTimers.all(), list = new ArrayList<>();
-        timerIndex.clear();
-        for (int i = 0; i < all.size(); i++) {  // only the ones ticked in the settings
-            if (!all.get(i).shown) continue;
-            list.add(all.get(i));
-            timerIndex.add(i);
-        }
+        dp = Math.min(dp, Math.min(w / 200f, h / 61f));
+        if (dp <= 0) return;
+        ShaderFxTimers.shownIndices(checkedTimers);
         long now = System.currentTimeMillis();
-        int shown = Math.min(20, list.size());
-        timerShown = shown;
-        float pw = 200 * dp, rh = 30 * dp, gap = 1 * dp, tool = 24 * dp, pad = 3 * dp;
+        float pw = 200 * dp, rh = 30 * dp, gap = dp, tool = 24 * dp, pad = 3 * dp;
+        int capacity = Math.max(1, Math.min(20, (int) ((h - tool - 2 * pad) / (rh + gap))));
+        timerPages = Math.max(1, (checkedTimers.size() + capacity - 1) / capacity);
+        timerPage = Math.min(timerPage, timerPages - 1);
+        timerIndex.clear();
+        int first = timerPage * capacity;
+        for (int i = first; i < checkedTimers.size() && i < first + capacity; i++)
+            timerIndex.add(checkedTimers.get(i));
+        int shown = timerShown = timerIndex.size();
         float ph = tool + pad + Math.max(1, shown) * (rh + gap) + pad;
         float x = clamp(timerX * w, 0, Math.max(0, w - pw)), y = clamp(timerY * h, 0, Math.max(0, h - ph));
         timerRect.set(x, y, x + pw, y + ph);
@@ -924,7 +937,8 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
         c.drawRect(timerRect, stroke);
 
         int running = 0, paused = 0;
-        for (ShaderFxTimers.Timer t : list) {
+        for (int index : timerIndex) {
+            ShaderFxTimers.Timer t = ShaderFxTimers.get(index);
             if (t.state == ShaderFxTimers.RUNNING) running++;
             else if (t.state == ShaderFxTimers.PAUSED) paused++;
         }
@@ -936,6 +950,11 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
         text.setTypeface(narrow);
         text.setTextSize(11.5f * dp);
         String sub = running > 0 ? running + " running" : paused > 0 ? paused + " paused" : "";
+        pageButton.setEmpty();
+        if (timerPages > 1) {
+            pageButton.set(x + tw + 8 * dp, y, x + pw - tool * 2.6f, y + tool);
+            sub = (timerPage + 1) + "/" + timerPages + "  Next >";
+        }
         if (!sub.isEmpty()) shadowed(c, "·  " + sub, x + 12 * dp + tw, y + 16.5f * dp, TEXT_DIM, 255);
         // toolbar buttons: pause all / resume all, reset all
         timerResetRect.set(x + pw - tool * 1.3f, y, x + pw, y + tool);
@@ -951,13 +970,15 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
             text.setTypeface(narrow);
             text.setTextSize(11.5f * dp);
             text.setTextAlign(Paint.Align.LEFT);
-            shadowed(c, all.isEmpty() ? "No timers yet: add them in the menu" : "No timers ticked in the menu", x + 6 * dp,
+            shadowed(c, "Select or add timers in the menu", x + 6 * dp,
                     by + 19 * dp, TEXT_DIM, 255);
             return;
         }
         boolean blinkOn = (SystemClock.uptimeMillis() / 400) % 2 == 0;
         for (int i = 0; i < shown; i++) {
-            ShaderFxTimers.Timer t = list.get(i);
+            ShaderFxTimers.Timer t = ShaderFxTimers.get(timerIndex.get(i));
+            while (styles.size() <= i) styles.add(new TimerStyle());
+            TimerStyle style = styles.get(i);
             float ry = by + i * (rh + gap);
             RectF row = timerRows.get(i);
             row.set(x + pad, ry, x + pw - pad, ry + rh);
@@ -965,15 +986,26 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
             long total = t.seconds * 1000L, left = t.msLeft(now);
             float frac = total > 0 ? clamp((float) left / total, 0f, 1f) : 0f;
             int nameCol = TEXT, timeCol = TEXT;
-            String time = ShaderFxTimers.clock(left, true);
+            long seconds = (left + 999) / 1000;
+            if (style.seconds != seconds) {
+                style.seconds = seconds;
+                style.label = ShaderFxTimers.clock(left, true);
+            }
+            String time = style.label;
 
             fill.setShader(null);
             fill.setColor(BAR_BG);
             c.drawRect(bl, ry, br, ry + rh, fill);
             switch (t.state) {
                 case ShaderFxTimers.RUNNING:
-                    fill.setShader(new LinearGradient(0, ry, 0, ry + rh, shade(t.color, 1.12f), shade(t.color, 0.72f),
-                            Shader.TileMode.CLAMP));
+                    if (style.gradient == null || style.color != t.color || style.y != ry || style.height != rh) {
+                        style.color = t.color;
+                        style.y = ry;
+                        style.height = rh;
+                        style.gradient = new LinearGradient(0, ry, 0, ry + rh, shade(t.color, 1.12f),
+                                shade(t.color, 0.72f), Shader.TileMode.CLAMP);
+                    }
+                    fill.setShader(style.gradient);
                     c.drawRect(bl, ry, bl + (br - bl) * frac, ry + rh, fill);
                     fill.setShader(null);
                     playIcon(c, bl + 12 * dp, ry + rh / 2, 5.5f * dp, TEXT);
@@ -1029,7 +1061,8 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
     private void playIcon(Canvas c, float cx, float cy, float r, int color) {
         fill.setShader(null);
         fill.setColor(color);
-        android.graphics.Path p = new android.graphics.Path();
+        android.graphics.Path p = iconPath;
+        p.rewind();
         p.moveTo(cx - r * 0.7f, cy - r);
         p.lineTo(cx + r, cy);
         p.lineTo(cx - r * 0.7f, cy + r);
@@ -1064,7 +1097,8 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
         float px = cx + (float) (r * Math.cos(a)), py = cy + (float) (r * Math.sin(a));
         float dx = (float) Math.sin(a), dy = (float) -Math.cos(a);  // the direction it points
         float hs = 3.2f * dp;
-        android.graphics.Path p = new android.graphics.Path();
+        android.graphics.Path p = iconPath;
+        p.rewind();
         p.moveTo(px + dx * hs, py + dy * hs);
         p.lineTo(px - dy * hs * 0.8f, py + dx * hs * 0.8f);
         p.lineTo(px + dy * hs * 0.8f, py - dx * hs * 0.8f);
@@ -1164,12 +1198,16 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
 
     private void timerTap(float x, float y) {
         long now = System.currentTimeMillis();
+        if (pageButton.contains(x, y)) {
+            timerPage = (timerPage + 1) % timerPages;
+            return;
+        }
         if (timerResetRect.contains(x, y)) {
-            ShaderFxTimers.resetAll();
+            ShaderFxTimers.resetAll(timerIndex);
             return;
         }
         if (timerPauseRect.contains(x, y)) {
-            ShaderFxTimers.pauseAll(now);
+            ShaderFxTimers.pauseAll(now, timerIndex);
             return;
         }
         int n = Math.min(timerShown, Math.min(timerRows.size(), timerIndex.size()));

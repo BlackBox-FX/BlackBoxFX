@@ -9,6 +9,7 @@
 #include <vector>
 
 namespace fx {
+thread_local ZoneFog drawFog{};
 namespace {
 
 void (*orig_glUseProgram)(GLuint) = nullptr;
@@ -16,6 +17,7 @@ void (*orig_glInvalidateFramebuffer)(GLenum, GLsizei, const GLenum *) = nullptr;
 void (*orig_glDiscardFramebufferEXT)(GLenum, GLsizei, const GLenum *) = nullptr;
 void *gSpare[32];
 
+void (*orig_glUniformMatrix4fv)(GLint,GLsizei,GLboolean,const GLfloat *) = nullptr;
 void (*orig_glUniform4fv)(GLint, GLsizei, const GLfloat *) = nullptr;
 
 thread_local GLuint tCurrentProgram = 0;
@@ -32,57 +34,71 @@ constexpr int kMaxTrackedFbo = 64;
 constexpr int kSceneDrawsForSnapshot = 8;
 thread_local int tDrawsSinceClear[kMaxTrackedFbo];
 thread_local GLuint tDrawFbo = 0;
+// Projection uniforms belong to a render target and a depth pass. A shadow
+// camera on another target must not switch the scene to the fallback planes.
+struct PassClip { int fbo=-1; ClipPlanes planes; };
+thread_local PassClip tClips[64];
+void rememberProjection(int fbo, float nearZ, float farZ) {
+    if (fbo<0 || !(nearZ>0 && farZ>nearZ && std::isfinite(farZ))) return;
+    tClips[fbo%64]={fbo,{nearZ,farZ}};
+}
 
-int slot(GLuint fbo) { return fbo < kMaxTrackedFbo ? (int) fbo : kMaxTrackedFbo - 1; }
+// Keep the common range allocation-free. Larger names are sparse GL IDs,
+// not array indices. Never merge independent framebuffers into one counter.
+thread_local std::map<GLuint, int> *tExtraDraws = nullptr;
 
-void countDraw() {
-    if (tInHook || tCurrentProgram == 0) return;
-    tDrawsSinceClear[slot(tDrawFbo)]++;
+int &drawCount(GLuint fbo) {
+    if (fbo < kMaxTrackedFbo) return tDrawsSinceClear[fbo];
+    if (!tExtraDraws) tExtraDraws = new std::map<GLuint, int>();
+    return (*tExtraDraws)[fbo];
+}
+
+// Only my_glUseProgram on a Unity thread sets this thread-local ID. Checking
+// it first avoids another thread-name lookup for every draw call.
+inline void countDraw() {
+    if (tCurrentProgram == 0 || tInHook) return;
+    ++drawCount(tDrawFbo);
 }
 
 void my_glBindFramebuffer(GLenum target, GLuint fbo) {
     if (!isUnityThread()) { orig_glBindFramebuffer(target, fbo); return; }
     // Only marks textures as drawn-into (no GL calls); their mipmaps are made at frame end.
-    if ((target == GL_FRAMEBUFFER || target == GL_DRAW_FRAMEBUFFER) && fbo != tDrawFbo && textureReplaceActive())
+    if (!tInHook && (target == GL_FRAMEBUFFER || target == GL_DRAW_FRAMEBUFFER) && fbo != tDrawFbo && textureReplaceActive())
         texReplaceOnFramebufferLeave(tDrawFbo);
     if (target == GL_FRAMEBUFFER || target == GL_DRAW_FRAMEBUFFER) tDrawFbo = fbo;
     orig_glBindFramebuffer(target, fbo);
 }
 
 void my_glClear(GLbitfield mask) {
-    if (!isUnityThread()) { orig_glClear(mask); return; }
     if (!tInHook && tCurrentProgram != 0 && (mask & GL_DEPTH_BUFFER_BIT)) {
-        int s = slot(tDrawFbo);
-        if (tDrawsSinceClear[s] >= kSceneDrawsForSnapshot && config().depthEffects) {
+        int &draws = drawCount(tDrawFbo);
+        if (draws >= kSceneDrawsForSnapshot && depthTrackingActive()) {
             tInHook = true;
-            captureDepthBeforeClear((int) tDrawFbo, tDrawsSinceClear[s]);
+            captureDepthBeforeClear((int) tDrawFbo, draws);
             tInHook = false;
         }
-        tDrawsSinceClear[s] = 0;
+        if (tClips[tDrawFbo%64].fbo==(int)tDrawFbo) tClips[tDrawFbo%64]={};
+        draws = 0;
     }
     orig_glClear(mask);
 }
 
 void my_glDrawElements(GLenum mode, GLsizei count, GLenum type, const void *indices) {
-    if (!isUnityThread()) { orig_glDrawElements(mode, count, type, indices); return; }
     countDraw();
     orig_glDrawElements(mode, count, type, indices);
 }
 
 void my_glDrawArrays(GLenum mode, GLint first, GLsizei count) {
-    if (!isUnityThread()) { orig_glDrawArrays(mode, first, count); return; }
     countDraw();
     orig_glDrawArrays(mode, first, count);
 }
 
 void my_glDrawElementsInstanced(GLenum mode, GLsizei count, GLenum type, const void *indices, GLsizei n) {
-    if (!isUnityThread()) { orig_glDrawElementsInstanced(mode, count, type, indices, n); return; }
     countDraw();
     orig_glDrawElementsInstanced(mode, count, type, indices, n);
 }
 
 void my_glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void *indices) {
-    if (!isUnityThread()) { orig_glDrawRangeElements(mode, start, end, count, type, indices); return; }
     countDraw();
     orig_glDrawRangeElements(mode, start, end, count, type, indices);
 }
@@ -90,7 +106,9 @@ void my_glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count
 struct ProgramInfo {
     signed char kind = 0;
     bool projChecked = false;
-    GLint projLoc = -1;
+    GLint vpLoc = -1, zLoc = -1, projLoc = -1, fogParams = -1, fogColor = -1;
+    float rgb[3]{};
+    bool hasColor = false;
 };
 // Pointer instead of a thread_local vector: no dynamic TLS initialiser (see ShaderFx.cpp).
 thread_local std::vector<ProgramInfo> *tProgramsPtr = nullptr;
@@ -106,6 +124,8 @@ ProgramInfo &programInfo(GLuint program) {
     EGLContext ctx = eglGetCurrentContext();
     if (ctx != tKindContext) {
         tPrograms.clear();
+        for (auto &p:tClips) p={};
+        drawFog = {};
         tKindContext = ctx;
     }
     if (program >= tPrograms.size()) tPrograms.resize(program + 64);
@@ -117,38 +137,162 @@ void trackProgram(GLuint program) {
     ProgramInfo &info = programInfo(program);
     if (!info.projChecked) {
         info.projChecked = true;
+        info.fogParams = glGetUniformLocation(program,"unity_FogParams");
+        if (info.fogParams >= 0) info.fogColor = glGetUniformLocation(program,"unity_FogColor");
+        info.vpLoc=glGetUniformLocation(program,"unity_MatrixVP");
+        info.zLoc=glGetUniformLocation(program,"_ZBufferParams");
         info.projLoc = glGetUniformLocation(program, "_ProjectionParams");
         while (glGetError() != GL_NO_ERROR) {}
     }
 }
 
-thread_local int tClipLogs = 0;
-
 void noteClipPlanes(float nearPlane, float farPlane) {
-    if (!(nearPlane > 0.0f) || !(farPlane > nearPlane)) return;
     GLint fbo = 0;
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fbo);
-    Config &c = config();
-    float oldNear = c.sceneNear.load(), oldFar = c.sceneFar.load();
-    bool changed = std::fabs(nearPlane - oldNear) > 0.001f * nearPlane || std::fabs(farPlane - oldFar) > 0.001f * farPlane;
-    if (!changed && c.sceneFbo.load() == fbo) return;
-    c.sceneNear = nearPlane;
-    c.sceneFar = farPlane;
-    c.sceneFbo = fbo;
-    if (changed && tClipLogs < 40) {
-        tClipLogs++;
-        LOGI("game camera clip planes: near %.3f far %.1f (fbo %d)", nearPlane, farPlane, fbo);
+    rememberProjection(fbo,nearPlane,farPlane);
+}
+
+// Unity need not upload _ProjectionParams on every pass. Prefer a matrix
+// sent to this framebuffer over a guess based on a previous frame.
+void my_glUniformMatrix4fv(GLint loc, GLsizei count, GLboolean transpose, const GLfloat *m) {
+    if (!tInHook && tCurrentProgram && loc>=0 && count==1 && m && !transpose &&
+        tCurrentProgram<tPrograms.size() && tPrograms[tCurrentProgram].vpLoc==loc) {
+        ClipPlanes p=perspectiveClip(m);
+        if (p.nearZ) rememberProjection(tDrawFbo,p.nearZ,p.farZ);
     }
+    orig_glUniformMatrix4fv(loc,count,transpose,m);
+}
+
+// ---- removing the game's uneven fog --------------------------------------------------------------
+// Bright zones (e.g. winter zone 2) use linear fog that is solid by ~150 m, but the game only applies
+// it to some objects: boulders, trees and fences turn into white cut-outs against unfogged cliffs.
+// Switch that per-object fog off BEFORE the game's shaders run; evenZoneHaze (ShaderFx.cpp) then adds
+// one haze by depth to everything. Never changes the draw distance. Tracked for every Unity program:
+// Unity uploads a uniform only when it changes, so a missed upload would stay wrong.
+struct FogProgram {
+    bool checked = false, hasParams = false, hasColor = false, pushed = false, alpha = false;
+    GLint params = -1, color = -1;
+    float original[4]{}, rgb[3]{};
+};
+thread_local std::vector<FogProgram> *tFogPrograms = nullptr;
+thread_local EGLContext tFogContext = EGL_NO_CONTEXT;
+thread_local GLuint tFogProgram = 0;
+void (*orig_glDeleteProgram)(GLuint) = nullptr;
+// True from the early haze until the world camera is done: water, particles and other see-through things
+// are drawn on top of the haze, so they need a distance fog of their own again.
+thread_local bool tAlphaPhase = false;
+
+void trackFogProgram(GLuint program) {
+    tFogProgram = 0;
+    if (!program) return;
+    if (!tFogPrograms) tFogPrograms = new std::vector<FogProgram>();
+    EGLContext ctx = eglGetCurrentContext();
+    if (ctx != tFogContext) { tFogPrograms->clear(); tFogContext = ctx; }
+    if (program >= tFogPrograms->size()) tFogPrograms->resize(program + 64);
+    FogProgram &p = (*tFogPrograms)[program];
+    if (!p.checked) {
+        p.checked = true;
+        p.params = glGetUniformLocation(program, "unity_FogParams");
+        p.color = glGetUniformLocation(program, "unity_FogColor");
+    }
+    if (p.params >= 0 || p.color >= 0) tFogProgram = program;
+}
+
+void my_glDeleteProgram(GLuint program) {
+    // IDs are reused after a zone change: forget the old uniform locations.
+    if (tFogPrograms && program < tFogPrograms->size()) (*tFogPrograms)[program] = {};
+    if (tFogProgram == program) tFogProgram = 0;
+    orig_glDeleteProgram(program);
+}
+
+// unity_FogParams = density/sqrt(ln2), density/ln2, -1/(end-start), end/(end-start)
+bool pushedFog(const FogProgram &p, float *out) {
+    const float *v = p.original;
+    if (!config().enabled || !config().zoneFogFix || !p.hasParams || !p.hasColor) return false;
+    for (int i = 0; i < 4; i++) if (!std::isfinite(v[i])) return false;
+    if (v[0] < 0 || std::fabs(v[1] - v[0] * 1.2011224f) > 0.01f * v[1] + 0.00001f) return false;
+    if (!(v[2] < -0.00001f && v[3] > 0)) return false;
+    if (0.299f * p.rgb[0] + 0.587f * p.rgb[1] + 0.114f * p.rgb[2] < 0.5f) return false;  // caves stay dark
+    const float end = -v[3] / v[2], start = end + 1.f / v[2];
+    if (!(end > start + 1.f)) return false;
+    out[0] = out[1] = out[2] = 0;  // factor = z*0 + 1: this object keeps its full colour
+    out[3] = 1;
+    if (tAlphaPhase) {  // straight line close to the haze curve, instead of the game's solid white at 150 m
+        const float far = std::max(end, config().worldTerrainDistance.load() * 0.4f), near = -5.f;
+        out[0] = v[0];
+        out[1] = v[1];
+        out[2] = -1.f / (far - near);
+        out[3] = far / (far - near);
+        return true;
+    }
+    static std::atomic<int> logs{0};
+    static thread_local float lastEnd = -1, lastStart = -1;
+    if ((std::fabs(end - lastEnd) > 1 || std::fabs(start - lastStart) > 1) && logs++ < 40)
+        LOGI("fog push: game fog %.1f..%.1f m -> off, colour %.2f %.2f %.2f", start, end, p.rgb[0], p.rgb[1], p.rgb[2]);
+    lastEnd = end;
+    lastStart = start;
+    return true;
+}
+
+// True when the upload was handled here.
+bool uploadFog(GLint location, GLsizei count, const GLfloat *value) {
+    if (!tFogProgram || tInHook || !value || count != 1 || location < 0) return false;
+    FogProgram &p = (*tFogPrograms)[tFogProgram];
+    const bool isParams = location == p.params, isColor = location == p.color;
+    if (!isParams && !isColor) return false;
+    if (isParams) { memcpy(p.original, value, sizeof(p.original)); p.hasParams = true; }
+    else { memcpy(p.rgb, value, sizeof(p.rgb)); p.hasColor = true; orig_glUniform4fv(location, 1, value); }
+    if (p.params < 0) return true;
+    // Colour and range arrive in either order; re-decide on both.
+    float out[4];
+    const bool push = pushedFog(p, out);
+    if (push) orig_glUniform4fv(p.params, 1, out);
+    else if (isParams || p.pushed) orig_glUniform4fv(p.params, 1, p.original);
+    p.pushed = push;
+    p.alpha = tAlphaPhase;
+    return true;
+}
+
+// Unity uploads the fog only when it changes, so switch a program over when it is used in the other phase.
+void syncFogPhase() {
+    if (!tFogProgram || tInHook) return;
+    FogProgram &p = (*tFogPrograms)[tFogProgram];
+    if (!p.pushed || p.alpha == tAlphaPhase || p.params < 0) return;
+    float out[4];
+    const bool push = pushedFog(p, out);
+    orig_glUniform4fv(p.params, 1, push ? out : p.original);
+    p.pushed = push;
+    p.alpha = tAlphaPhase;
 }
 
 void my_glUniform4fv(GLint location, GLsizei count, const GLfloat *value) {
-    if (!isUnityThread()) { orig_glUniform4fv(location, count, value); return; }
     if (tCurrentProgram != 0 && !tInHook && location >= 0 && value && count >= 1 &&
         tCurrentProgram < tPrograms.size()) {
-        const ProgramInfo &info = tPrograms[tCurrentProgram];
+        ProgramInfo &info = tPrograms[tCurrentProgram];
+        if (location == info.fogColor) {
+            memcpy(info.rgb,value,sizeof(info.rgb));
+            info.hasColor=true;
+        } else if (location == info.fogParams && info.hasColor && zoneFogActive) {
+            ZoneFog f;
+            memcpy(f.rgb,info.rgb,sizeof(f.rgb));
+            if (value[2]<-0.00001f && value[3]>0) {
+                f.start=(1.f-value[3])/value[2];
+                f.end=-value[3]/value[2];
+                if (f.start>=0 && f.end>f.start+1 && f.end<10000) f.mode=1;
+            } else if (value[1]>0 && value[1]<1.44f) {
+                f.mode=2;
+                f.density=value[1]*0.69314718f;
+            }
+            for (float v:f.rgb) if (!(v>=0 && v<=1)) f.mode=0;
+            f.expires=nowSec()+0.35;
+            drawFog=f;
+        }
+        if (info.zLoc==location && value[2]<0 && value[3]>0 &&
+            std::isfinite(value[2]) && value[3]+value[2]>0)
+            noteClipPlanes(1.f/value[3],1.f/(value[2]+value[3]));
         if (info.projLoc == location) noteClipPlanes(value[1], value[2]);
     }
-    orig_glUniform4fv(location, count, value);
+    if (!uploadFog(location, count, value)) orig_glUniform4fv(location, count, value);
 }
 
 bool isUiProgram(GLuint program) {
@@ -175,6 +319,9 @@ bool drawingToWindow() {
 }
 
 thread_local int tSplitLogs = 0;
+// Unity's own call after the world camera (onWorldCameraDone). While it arrives every frame there is no
+// need to guess the start of the HUD from its shaders, which world-space UI could trigger too early.
+thread_local bool tEventThisFrame = false, tEventLastFrame = false;
 
 void onUiProgram() {
     GLint fbo = 0, vp[4] = {0, 0, 0, 0};
@@ -200,11 +347,19 @@ void onUiProgram() {
 }
 
 void my_glUseProgram(GLuint program) {
-    if (!tInHook && program != 0 && config().enabled && isUnityThread()) {
-        tInHook = true;
-        trackProgram(program);
-        if (config().hudExclude && isUiProgram(program)) onUiProgram();
-        tInHook = false;
+    if (!tInHook && isUnityThread()) {
+        tCurrentProgram = 0;
+        if (program && config().enabled && !effectAlreadyProcessed()) {
+            tInHook = true;
+            if (depthTrackingActive()) trackProgram(program);
+            if (config().hudExclude && !tEventLastFrame && isUiProgram(program)) onUiProgram();
+            if (effectAlreadyProcessed()) tCurrentProgram = 0;
+            tInHook = false;
+        }
+        trackFogProgram(program);
+        orig_glUseProgram(program);
+        syncFogPhase();
+        return;
     }
     orig_glUseProgram(program);
 }
@@ -222,7 +377,7 @@ bool discardsWindowDepth(GLenum target, GLsizei count, const GLenum *attachments
 }
 
 void my_glInvalidateFramebuffer(GLenum target, GLsizei count, const GLenum *attachments) {
-    if (!tInHook && config().enabled && config().depthEffects && isUnityThread() &&
+    if (!tInHook && config().enabled && depthTrackingActive() && isUnityThread() &&
         discardsWindowDepth(target, count, attachments)) {
         tInHook = true;
         captureDepthNow();
@@ -232,7 +387,7 @@ void my_glInvalidateFramebuffer(GLenum target, GLsizei count, const GLenum *atta
 }
 
 void my_glDiscardFramebufferEXT(GLenum target, GLsizei count, const GLenum *attachments) {
-    if (!tInHook && config().enabled && config().depthEffects && isUnityThread() &&
+    if (!tInHook && config().enabled && depthTrackingActive() && isUnityThread() &&
         discardsWindowDepth(target, count, attachments)) {
         tInHook = true;
         captureDepthNow();
@@ -253,12 +408,59 @@ void hookAll(const char *name, void *replacement, void **orig, int &spare) {
 
 }
 
-int drawsSinceDepthClear(int fbo) {
-    return fbo < 0 ? 0 : tDrawsSinceClear[slot((GLuint) fbo)];
+ClipPlanes projectionForDepth(int fbo) {
+    if (fbo<0 || tClips[fbo%64].fbo!=fbo) return {};
+    return tClips[fbo%64].planes;
 }
 
+int drawsSinceDepthClear(int fbo) {
+    return fbo < 0 ? 0 : drawCount((GLuint) fbo);
+}
+
+// Called by Unity on its render thread, right after the world camera and before the HUD (overlay canvases
+// are drawn after every camera, and Unity clears the depth for them only then).
+void onWorldCameraEvent(int eventId) {
+    if (eventId == kEventOpaqueDone) {
+        if (tInHook || !isUnityThread() || !config().enabled || !config().hudExclude || !config().renderEvent ||
+            effectAlreadyProcessed())
+            return;
+        tInHook = true;
+        GLint fbo = 0, vp[4] = {0, 0, 0, 0};
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fbo);
+        glGetIntegerv(GL_VIEWPORT, vp);
+        tAlphaPhase = runEarlyHaze(fbo, vp[0], vp[1], vp[2], vp[3]);
+        tInHook = false;
+        return;
+    }
+    tAlphaPhase = false;
+    if (tInHook || !isUnityThread() || !config().enabled || !config().hudExclude || !config().renderEvent ||
+        effectAlreadyProcessed())
+        return;
+    tInHook = true;
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) {
+        GLint fbo = 0, vp[4] = {0, 0, 0, 0};
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fbo);
+        glGetIntegerv(GL_VIEWPORT, vp);
+        LOGI("render event: world camera done, fbo %d viewport %dx%d at %d,%d", fbo, vp[2], vp[3], vp[0], vp[1]);
+    }
+    onUiProgram();
+    if (effectAlreadyProcessed()) {
+        tEventThisFrame = true;
+        tCurrentProgram = 0;
+    }
+    tInHook = false;
+}
+
+bool frameUsedRenderEvent() { return tEventThisFrame; }
+
 void renderHooksEndFrame() {
+    tEventLastFrame = tEventThisFrame;
+    tEventThisFrame = false;
+    tAlphaPhase = false;
+    for (auto &p:tClips) p={};
     memset(tDrawsSinceClear, 0, sizeof(tDrawsSinceClear));
+    if (tExtraDraws) tExtraDraws->clear();
 }
 
 bool renderHooksBusy() { return tInHook; }
@@ -271,6 +473,8 @@ void installRenderHooks() {
             (void **) &orig_glInvalidateFramebuffer, spare);
     hookAll("glDiscardFramebufferEXT", (void *) my_glDiscardFramebufferEXT,
             (void **) &orig_glDiscardFramebufferEXT, spare);
+    hookAll("glDeleteProgram", (void *) my_glDeleteProgram, (void **) &orig_glDeleteProgram, spare);
+    hookAll("glUniformMatrix4fv", (void *) my_glUniformMatrix4fv, (void **) &orig_glUniformMatrix4fv, spare);
     hookAll("glUniform4fv", (void *) my_glUniform4fv, (void **) &orig_glUniform4fv, spare);
     hookAll("glBindFramebuffer", (void *) my_glBindFramebuffer, (void **) &orig_glBindFramebuffer, spare);
     hookAll("glClear", (void *) my_glClear, (void **) &orig_glClear, spare);

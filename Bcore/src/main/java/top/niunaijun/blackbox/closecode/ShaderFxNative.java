@@ -18,6 +18,8 @@ public final class ShaderFxNative {
 
     public static native void reload();
 
+    public static native void reloadSettings();
+
     public static native boolean resetPreset(String name);
 
     /** Addons overlay data: nameplates + damage meter lines (see WorldFx.cpp addonsSnapshot). */

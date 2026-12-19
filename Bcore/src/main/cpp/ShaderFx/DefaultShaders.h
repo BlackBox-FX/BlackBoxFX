@@ -82,6 +82,93 @@ void main() {
 }
 )"
 
+// Enhanced works in the captured display range. Preserve endpoints and avoid
+// introducing a second exposure transform or forcing the user's bloom switch.
+#define SHADERFX_ENHANCED_BODY R"(
+vec3 tap(vec2 o) { return texture(uTex, vUv + o * uTexel).rgb; }
+float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+float hash(highp vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
+
+void main() {
+    vec3 scene = texture(uTex, vUv).rgb;
+    vec3 c = scene;
+    float noise = hash(gl_FragCoord.xy);
+
+    // Contrast-adaptive sharpening: sharpens real edges, leaves flat or grainy areas alone.
+    if (SHARPEN > 0.0) {
+        vec3 n = tap(vec2(0.0, 1.0)), s = tap(vec2(0.0, -1.0));
+        vec3 e = tap(vec2(1.0, 0.0)), w = tap(vec2(-1.0, 0.0));
+        vec3 mn = min(c, min(min(n, s), min(e, w)));
+        vec3 mx = max(c, max(max(n, s), max(e, w)));
+        vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0));
+        vec3 wgt = -amp / mix(8.0, 5.0, SHARPEN);
+        c = clamp((c + (n + s + e + w) * wgt) / (1.0 + 4.0 * wgt), 0.0, 1.0);
+    }
+
+    if (uDepthValid > 0.5 && rawDepth(vUv) < 0.99999) {
+        highp float dist = linearDepth(vUv);
+        // Sample opposite points at full resolution. Only nearby, continuous
+        // surfaces can shade one another. Reject a pair across a silhouette.
+        if (AO > 0.0 && AO_RADIUS > 0.0 && dist < 26.0) {
+            highp float radius = clamp(AO_RADIUS * uResolution.y * 0.35 / max(dist,1.0),1.0,8.0);
+            highp float thickness = max(AO_THICKNESS,0.01);
+            highp vec2 dir = vec2(1.0,0.0);
+            highp float shadow = 0.0;
+            for (int i=0; i<4; ++i) {
+                highp vec2 offset = round(dir*radius)*uTexel;
+                if (all(lessThan(abs(vUv-0.5)+abs(offset),vec2(0.5)))) {
+                    highp float a = dist-linearDepth(vUv+offset);
+                    highp float b = dist-linearDepth(vUv-offset);
+                    highp float jump = max(abs(a),abs(b))/thickness;
+                    highp float bend = (a+b)/thickness;
+                    shadow += (1.0-smoothstep(0.45,1.0,jump))*smoothstep(0.05,0.55,bend);
+                }
+                dir = mat2(0.70710678,0.70710678,-0.70710678,0.70710678)*dir;
+            }
+            float fade = 1.0-smoothstep(8.0,26.0,dist);
+            c *= 1.0 - AO*fade*min(shadow*0.25,0.50);
+        }
+        if (FOG > 0.0 && dist > FOG_START) {
+            vec4 sky = texture(uSky,vec2(0.5));
+            vec3 tint = vec3(0.69,0.77,0.86);
+            if (sky.a > 0.5) tint = mix(tint,sky.rgb,0.65);
+            float fade = 1.0-exp(-(dist-FOG_START)*FOG_DENSITY);
+            c = mix(c,tint,FOG*fade);
+        }
+    }
+    // Reuse the scene mip chain for local light diffusion. At LOD 0
+    // the difference vanishes, including when mipmaps are disabled.
+    vec3 soft = textureLod(uTex, vUv, 3.0).rgb;
+    vec3 wide = textureLod(uTex, vUv, 4.0).rgb;
+    vec3 light = mix(soft,wide,0.35);
+    float bright = smoothstep(0.62,0.94,max(light.r,max(light.g,light.b)));
+    vec3 halo = max(light-scene,vec3(0.0))*bright*0.55;
+    vec3 glow = (max(texture(uBloom,vUv).rgb,vec3(0.0))+halo)*GLOW;
+    c += (1.0-c) * (glow/(1.0+glow));
+    c *= BRIGHTNESS;
+
+    // Separate shadow and sunlit hues while preserving blacks and whites.
+    float y = luma(c);
+    float mid = 4.0*y*(1.0-y);
+    vec3 tone = mix(vec3(-0.035,0.002,0.040),vec3(0.052,0.015,-0.042),
+                    smoothstep(0.24,0.76,y));
+    c += mid*(tone+vec3(0.018));
+    c -= 0.066*smoothstep(vec3(0.72),vec3(1.04),c);
+    c = clamp(c,0.0,1.0);
+    float l = luma(c);
+    float sat = max(c.r,max(c.g,c.b))-min(c.r,min(c.g,c.b));
+    float boost = (SATURATION-1.0+VIBRANCE*(1.0-sat));
+    // Ease saturation near the gamut boundary to retain coloured detail.
+    float room = min(min(c.r,min(c.g,c.b)),1.0-max(c.r,max(c.g,c.b)));
+    if (boost > 0.0) boost *= smoothstep(0.0,0.15,room);
+    c = clamp(c+(c-l)*boost,0.0,1.0);
+    c = mix(c,c*c*(3.0-2.0*c),CONTRAST);
+    c = applyLut(c);
+    c += (noise-0.5)*DITHER/255.0;
+    fragColor = vec4(clamp(c,0.0,1.0),1.0);
+}
+)"
+
 struct ShaderFxPreset {
     const char *name;
     const char *source;
@@ -185,6 +272,23 @@ const vec3  HIGHLIGHT_TINT = vec3(0.012, 0.008, 0.0);
 const float VIGNETTE     = 0.12;
 const float DITHER       = 1.0;
 )" SHADERFX_COMMON_BODY},
+
+    {"enhanced", R"(// )" SHADERFX_PRESET_TAG R"( - enhanced (revision 3)
+// Crisp detail, cool shadows, warm light and restrained highlight diffusion.
+const float SHARPEN      = 1.0;
+const float GLOW         = 0.32;
+const float AO           = 0.39;
+const float AO_RADIUS    = 0.21;
+const float AO_THICKNESS = 0.235;
+const float FOG          = 0.115;
+const float FOG_START    = 35.0;
+const float FOG_DENSITY  = 0.012;
+const float BRIGHTNESS   = 1.0;
+const float SATURATION   = 1.21;
+const float VIBRANCE     = 0.19;
+const float CONTRAST     = 0.14;
+const float DITHER       = 1.0;
+)" SHADERFX_ENHANCED_BODY},
 
     {"debug_depth", R"(// )" SHADERFX_PRESET_TAG R"( - debug_depth
 // Shows the captured scene depth (near = white, far = black, red = no depth this frame).
@@ -301,7 +405,7 @@ What it does (each can be switched off in config.txt)
 
 Files (edits apply in about a second, no restart needed)
   config.txt       all settings (rendering upgrades need a game restart)
-  <name>.frag      a preset: beautiful, cinematic, clarity, vivid, debug_depth
+  <name>.frag      a preset: beautiful, cinematic, clarity, enhanced, vivid, debug_depth
   *.cube           colour LUTs (Adobe/Resolve 3D LUT format, any size up to 128)
   last_error.txt   appears if a preset fails to compile (the previous shader stays active)
 
@@ -332,6 +436,6 @@ Writing your own preset
 
 Performance
   The log line "stats:" shows fps and the effect's CPU/GPU time per frame.
-  Cheapest to most expensive: clarity < vivid < beautiful < cinematic.
+  Clarity is the lightest. Enhanced adds optional SMAA and depth-aware contact shading.
   bloom=0, depth_effects=0 and msaa=0 each save GPU time.
 )";

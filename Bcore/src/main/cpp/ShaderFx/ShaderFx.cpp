@@ -1,5 +1,8 @@
 #include "Common.h"
 #include "DefaultShaders.h"
+#include "third_party/smaa/SmaaGlsl.h"
+#include "third_party/smaa/AreaTex.h"
+#include "third_party/smaa/SearchTex.h"
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -27,7 +30,7 @@ constexpr double kStatsIntervalSec = 5.0;
 constexpr int kBloomLevels = 6;
 constexpr int kTimerQueries = 4;
 
-enum TextureUnit { kUnitScene = 0, kUnitBloom = 1, kUnitDepth = 2, kUnitLut = 3, kUnitAo = 4, kUnitSky = 5, kUnitCount = 6 };
+enum TextureUnit { kUnitScene = 0, kUnitBloom = 1, kUnitDepth = 2, kUnitLut = 3, kUnitAo = 4, kUnitSky = 5, kUnitFogStep = 6, kUnitCount = 7 };
 enum Stage { kStageCapture = 0, kStageBloom, kStageAo, kStageFinal, kStageCount };
 const char *kStageNames[kStageCount] = {"capture", "bloom", "ao", "final"};
 
@@ -61,8 +64,25 @@ uniform float uLutStrength;      // 0 when no LUT is loaded
 
 highp float rawDepth(highp vec2 uv) { return texture(uDepth, uv).r; }
 highp float linearDepth(highp vec2 uv) {
-    highp float z = rawDepth(uv) * 2.0 - 1.0;
-    return 2.0 * uNear * uFar / (uFar + uNear - z * (uFar - uNear));
+    highp float z = rawDepth(uv);
+    return uNear / ((1.0-z) + z*(uNear/uFar));
+}
+uniform highp sampler2D uFogStep;
+uniform highp vec4 uZoneCurve;
+uniform highp vec3 uZoneTint;
+// The game's per-object fog is off in bright zones (RenderHooks.cpp, uploadFog). Give every surface
+// the same haze by distance instead, so rocks, cliffs and ground match. The sky is left alone.
+vec3 evenZoneHaze(vec3 c) {
+    if (uZoneCurve.x != 1.0 || uDepthValid < 0.5) return c;
+    if (dot(uZoneTint,vec3(0.299,0.587,0.114)) < 0.5) return c;
+    highp float z = rawDepth(vUv);
+    if (z >= 0.999999 || z <= 0.0) return c;
+    highp float bias = texelFetch(uFogStep,ivec2(0,0),0).r * 0.004;
+    highp float d = 1.0 / ((1.0-z)/uNear + z/uFar + bias);
+    highp float a = clamp((d-uZoneCurve.y)/(uZoneCurve.z-uZoneCurve.y),0.0,1.0);
+    // Fog amount 4 (higher = thicker sooner). Solid only at the scenery limit, so the far edge melts into the sky.
+    a = 1.0-pow(1.0-a,4.0);
+    return mix(c, uZoneTint, a*smoothstep(5.0,40.0,d));
 }
 vec3 applyLut(vec3 c) {
     if (uLutStrength <= 0.0) return c;
@@ -299,8 +319,8 @@ uniform float uFar;
 uniform float uRadius;
 uniform float uThickness;
 float lin(vec2 uv) {
-    float z = texture(uDepth, uv).r * 2.0 - 1.0;
-    return 2.0 * uNear * uFar / (uFar + uNear - z * (uFar - uNear));
+    float z = texture(uDepth, uv).r;
+    return uNear / ((1.0-z) + z*(uNear/uFar));
 }
 void main() {
     if (texture(uDepth, vUv).r >= 0.99999) { fragColor = vec4(1.0); return; }  // sky
@@ -324,6 +344,71 @@ void main() {
     fragColor = vec4(vec3(1.0 - occlusion / max(samples, 1.0)), 1.0);
 }
 )";
+// The same haze as evenZoneHaze, blended straight onto the solid scenery before Unity draws names, snow
+// and water (they write no depth, so a late haze fogged them like whatever is behind them) and before
+// anti-aliasing (which smeared unhazed edge pixels into the sky as a dark outline).
+const char *kHazeShader = R"(#version 300 es
+precision highp float;
+in vec2 vUv;
+out vec4 fragColor;
+uniform highp sampler2D uDepth, uStep;
+uniform vec4 uClip;   // near, far, haze start, haze end
+uniform vec3 uTint;
+void main() {
+    float z = texture(uDepth, vUv).r;
+    if (z >= 0.999999 || z <= 0.0) discard;
+    float bias = texelFetch(uStep, ivec2(0), 0).r * 0.004;
+    float d = 1.0 / ((1.0-z)/uClip.x + z/uClip.y + bias);
+    float a = clamp((d-uClip.z)/(uClip.w-uClip.z), 0.0, 1.0);
+    a = 1.0-pow(1.0-a, 4.0);
+    fragColor = vec4(uTint, a*smoothstep(5.0, 40.0, d));
+}
+)";
+// Projection and depth can arrive one frame apart. A far-plane mismatch
+// shifts inverse distance by essentially the same amount across the scene.
+// Require agreement across the screen, ignoring sky, nearby objects and cuts.
+// (0,0) stores a one-frame correction; columns 1..8 hold the depth samples.
+const char *kFogStepShader = R"(#version 300 es
+precision highp float;
+uniform highp sampler2D uPrevious, uDepth;
+uniform vec2 uInvClip;
+uniform int uContinue;
+out vec4 fragColor;
+float invDistance(ivec2 p) {
+    vec2 uv = vec2(0.10,0.22) + (vec2(p)+0.5)*vec2(0.10,0.095);
+    float z=textureLod(uDepth,uv,0.0).r;
+    float v=(1.0-z)*uInvClip.x + z*uInvClip.y;
+    return z<0.999999 && v>0.003 && v<0.0625 ? v : 0.0;
+}
+void main() {
+    ivec2 id=ivec2(gl_FragCoord.xy);
+    fragColor=vec4(0.0);
+    if (id.x>0) {
+        float q=floor(invDistance(id-ivec2(1,0))*1048560.0+0.5);
+        fragColor.rg=vec2(floor(q/256.0),mod(q,256.0))/255.0;
+        return;
+    }
+    if(id.y!=0 || uContinue==0 || texelFetch(uPrevious,ivec2(0),0).r>0.0) return;
+    float total=0.0, sum=0.0, votes=0.0, squares=0.0;
+    for(int y=0;y<6;++y) for(int x=0;x<8;++x) {
+        vec2 code=texelFetch(uPrevious,ivec2(x+1,y),0).rg;
+        float prev=dot(code,vec2(256.0,1.0))*255.0/1048560.0;
+        float cur=invDistance(ivec2(x,y));
+        if(prev==0.0 || cur==0.0) continue;
+        total+=1.0;
+        float delta=prev-cur;
+        if(delta>0.00065 && delta<0.0035) {
+            sum+=delta;
+            squares+=delta*delta;
+            votes+=1.0;
+        }
+    }
+    if(votes<6.0 || votes<total*0.57) return;
+    float mean=sum/votes;
+    if(squares/votes-mean*mean<0.00000018) fragColor.r=mean/0.004;
+}
+)";
+
 const char *kSkyShader = R"(#version 300 es
 precision highp float;
 out vec4 fragColor;
@@ -359,9 +444,25 @@ struct Target {
     GLint width = 0, height = 0;
 };
 
+struct SmaaState {
+    struct Pass {
+        GLuint program = 0;
+        GLint metrics = -1;
+    } passes[3];
+    GLuint area = 0, search = 0;
+    Target edges, weights;
+    bool failed = false;
+};
+
 struct FxState {
+    SmaaState smaa;
+    bool enhanced = false;
     EGLContext context = EGL_NO_CONTEXT;
     bool failed = false;
+    double retryCaptureAt = 0;
+    bool knownPreset = false, needsDepth = true, needsSky = true, needsMips = true, needsBloom = true;
+    bool fxaaHasMips = false;
+    std::string activeSource, activePreset;
 
     bool surfaceKnown = false;
     EGLint surfRed = 0, surfAlpha = 0, surfDepth = 0, surfStencil = 0, surfSamples = 0;
@@ -369,7 +470,7 @@ struct FxState {
     GLuint vao = 0, vbo = 0;
     GLuint program = 0;
     GLint uTex = -1, uTexel = -1, uResolution = -1, uTime = -1, uBloom = -1, uDepth = -1,
-          uDepthValid = -1, uNear = -1, uFar = -1, uLut = -1, uLutSize = -1, uLutStrength = -1, uAO = -1;
+          uFogStep = -1, uZoneCurve = -1, uZoneTint = -1, uDepthValid = -1, uNear = -1, uFar = -1, uLut = -1, uLutSize = -1, uLutStrength = -1, uAO = -1;
     GLuint bloomPrefilter = 0, bloomDown = 0, bloomUp = 0;
     GLint preSrc = -1, preTexel = -1, preThreshold = -1, downSrc = -1, downTexel = -1,
           upSrc = -1, upTexel = -1, upRadius = -1;
@@ -389,6 +490,19 @@ struct FxState {
     Target ao;
     Target sky[2];
     int skyIndex = 0;
+    GLuint hazeProgram = 0;
+    GLint hazeDepth = -1, hazeStep = -1, hazeClip = -1, hazeTint = -1;
+    bool hazeBroken = false, hazeDone = false, loggedHaze = false;
+    int hazeFbo = -1;
+    GLuint hazeStepTexture = 0;
+    ZoneFog hazeFog{};
+    GLuint fogStepProgram=0;
+    Target fogGrid[2];
+    int fogGridIndex=0, fogGridFbo=-1, fogGridW=0, fogGridH=0;
+    GLint gridDepth=-1, gridPrevious=-1, gridInvClip=-1, gridContinue=-1;
+    double gridAt=0;
+    uintptr_t gridOwner=0;
+    bool gridFailed=false;
     GLuint skyProgram = 0;
     GLint skyScene = -1, skyDepth = -1, skyPrevious = -1, skyRate = -1, uSky = -1;
     float presetAo = 0, presetAoRadius = 0.6f, presetAoThickness = 0.35f;
@@ -425,7 +539,13 @@ struct FxState {
     double startTime = 0, statsStart = 0, statsFxTime = 0;
     double lastSkyTime = 0;
     float frameNear = 0.3f, frameFar = 500.0f;
+    int clipSource=0;
     bool loggedClipSource = false;
+    ClipPlanes capturedClip{}, lastSceneClip{};
+    int lastSceneFbo=-1;
+    double lastSceneAt=0, lastFogAt=0;
+    ZoneFog visualFog{};
+    int statsEventFrames = 0;
     int statsFrames = 0, statsUiSplits = 0, statsDepthFrames = 0;
     bool timerSupported = false;
     GLuint timers[kTimerQueries][kStageCount] = {};
@@ -649,8 +769,10 @@ std::vector<std::string> listPresets() {
         }
         closedir(dir);
     }
-    if (names.empty()) {
-        for (const auto &p : kDefaultPresets) names.emplace_back(p.name);
+    // Bundled shaders remain selectable even when the external folder is read-only.
+    for (const auto &p : kDefaultPresets) {
+        if (!strstr(p.name, "debug") && std::find(names.begin(), names.end(), p.name) == names.end())
+            names.emplace_back(p.name);
     }
     std::sort(names.begin(), names.end());
     return names;
@@ -665,6 +787,9 @@ void cacheUniforms() {
     gFx.uBloom = glGetUniformLocation(p, "uBloom");
     gFx.uDepth = glGetUniformLocation(p, "uDepth");
     gFx.uDepthValid = glGetUniformLocation(p, "uDepthValid");
+    gFx.uFogStep = glGetUniformLocation(p,"uFogStep");
+    gFx.uZoneCurve = glGetUniformLocation(p,"uZoneCurve");
+    gFx.uZoneTint = glGetUniformLocation(p,"uZoneTint");
     gFx.uNear = glGetUniformLocation(p, "uNear");
     gFx.uFar = glGetUniformLocation(p, "uFar");
     gFx.uLut = glGetUniformLocation(p, "uLut");
@@ -682,27 +807,111 @@ void readPresetAoSettings(const std::string &source) {
     if (v.count("AO_THICKNESS")) gFx.presetAoThickness = std::max(0.01f, v["AO_THICKNESS"]);
 }
 
+// Only specialize the shipped GLSL body, including menu edits to its literal constants.
+// Unrecognized shaders can sample any input, so leave all configured passes available.
+void planPasses(const std::string &source) {
+    gFx.enhanced = false;
+    gFx.knownPreset = false;
+    gFx.needsDepth = gFx.needsSky = gFx.needsMips = gFx.needsBloom = true;
+    std::string normalized = source;
+    normalized.erase(std::remove(normalized.begin(), normalized.end(), '\r'), normalized.end());
+    bool enhanced = normalized.find(SHADERFX_ENHANCED_BODY) != std::string::npos;
+    const char *body = enhanced ? SHADERFX_ENHANCED_BODY : SHADERFX_COMMON_BODY;
+    auto pos = normalized.find(body);
+    if (pos == std::string::npos || pos + strlen(body) != normalized.size() ||
+        normalized.find('#') != std::string::npos) return;
+    auto literal = [&](const char *key, float &v) {
+        std::string decl = std::string("const float ") + key + " ";
+        auto at = normalized.find(decl);
+        if (at == std::string::npos || at >= pos || (at && normalized[at-1] != '\n') ||
+            normalized.find(decl, at + 1) != std::string::npos) return false;
+        int consumed = 0;
+        return sscanf(normalized.c_str() + at + decl.size(), " = %f ;%n", &v, &consumed) == 1 &&
+               consumed > 0 && std::isfinite(v);
+    };
+    float ao, dof = 0, fog, glow;
+    if (!literal("AO", ao) || (!enhanced && !literal("DOF", dof)) || !literal("FOG", fog) || !literal("GLOW", glow)) return;
+    gFx.enhanced = enhanced;
+    gFx.knownPreset = true;
+    gFx.needsSky = fog > 0;
+    gFx.needsMips = dof > 0 || gFx.needsSky;
+    gFx.needsDepth = ao > 0 || gFx.needsMips;
+    gFx.needsBloom = glow != 0;
+}
+
+bool zoneDepth() {
+    return config().zoneFogFix && config().hudExclude && zoneFogActive &&
+           gFx.knownPreset && gFx.uZoneCurve>=0;
+}
+
+bool useDepth() {
+    return config().enabled && config().depthEffects && (gFx.needsDepth || zoneDepth());
+}
+
 void loadPreset(const std::string &name) {
     std::string file = path(name + ".frag");
     std::string source;
     long mtime = mtimeOf(file);
     if (mtime < 0 || !readFile(file, source)) source = bundledSource(name);
-    std::string fragSource = source.find("#version") != std::string::npos
-                             ? source : std::string(kFragmentHeader) + source;
-    std::string error;
-    GLuint program = link(fragSource, error);
     gFx.loadedPreset = name;
     gFx.loadedPresetMtime = mtime;
+    if (gFx.program && gFx.activeSource == source) {
+        if (gFx.activePreset != name) unlink(path("last_error.txt").c_str());
+        gFx.activePreset = name;
+        return;
+    }
+    std::string fragSource = source.find("#version") != std::string::npos
+                             ? source : std::string(kFragmentHeader) + source;
+    // Keep on-disk presets and the SMAA body comparison intact. Only extend
+    // the two bundled shader bodies, leaving custom and diagnostic shaders alone.
+    std::string clean=source;
+    clean.erase(std::remove(clean.begin(),clean.end(),'\r'),clean.end());
+    for (const char *body : {SHADERFX_COMMON_BODY, SHADERFX_ENHANCED_BODY}) {
+        size_t len=strlen(body);
+        if (clean.size()<len || clean.compare(clean.size()-len,len,body)!=0 ||
+            clean.find('#')!=std::string::npos) continue;
+        // Reduce sharpening across high-contrast material boundaries before
+        // the fog floor is applied. Retain fine detail and the near field.
+        auto sharpen=fragSource.rfind("        c = clamp((c +");
+        if (sharpen!=std::string::npos) fragSource.insert(sharpen,R"(
+        if (uZoneCurve.x>0.5 && uDepthValid>0.5) {
+            vec3 span=mx-mn;
+            float edge=max(span.r,max(span.g,span.b));
+            highp float z=rawDepth(vUv);
+            highp float invD=(1.0-z)/uNear+z/uFar;
+            float distant=(1.0-smoothstep(0.04,0.10,invD))*float(z<0.999999);
+            if (uZoneCurve.x==1.0 || uZoneCurve.x==4.0)
+                distant*=smoothstep(0.0,0.12,1.0-uZoneCurve.y*invD);
+            wgt*=1.0-distant*smoothstep(0.055,0.22,edge);
+        }
+)");
+        auto finish=fragSource.rfind("    c *= BRIGHTNESS;");
+        if (finish!=std::string::npos) fragSource.insert(finish,"    c = evenZoneHaze(c);\n");
+        break;
+    }
+    std::string error;
+    GLuint program = link(fragSource, error);
     if (!program) {
         LOGE("preset '%s' failed to compile, keeping previous shader:\n%s", name.c_str(), error.c_str());
         writeFile(path("last_error.txt"), "Preset: " + name + "\n\n" + error);
         if (gFx.program == 0) {
             gFx.program = link(std::string(kFragmentHeader) + kDefaultPresets[0].source, error);
+            if (gFx.program) {
+                gFx.activePreset = kDefaultPresets[0].name;
+                gFx.activeSource = kDefaultPresets[0].source;
+                readPresetAoSettings(gFx.activeSource);
+                planPasses(gFx.activeSource);
+            }
         }
     } else {
         if (gFx.program) glDeleteProgram(gFx.program);
         gFx.program = program;
+        gFx.activeSource = source;
+        gFx.activePreset = name;
         readPresetAoSettings(source);
+        planPasses(source);
+        LOGI("pipeline: known=%d depth=%d sky=%d mip consumer=%d bloom consumer=%d",
+             gFx.knownPreset, gFx.needsDepth, gFx.needsSky, gFx.needsMips, gFx.needsBloom);
         unlink(path("last_error.txt").c_str());
         LOGI("loaded preset '%s'", name.c_str());
     }
@@ -790,14 +999,10 @@ void *fileWatcher(void *) {
 void checkForChanges() {
     static bool watcherStarted = false;
     bool forced = config().forceReload.exchange(false);
+    bool settings = config().reloadSettings.exchange(false);
     bool first = gFx.loadedGeneration < 0;
-    if (!forced && !first && ++gFx.framesSinceCheck < kReloadCheckInterval) return;
+    if (!forced && !settings && !first && ++gFx.framesSinceCheck < kReloadCheckInterval) return;
     gFx.framesSinceCheck = 0;
-    if (forced) {
-        gFx.configMtime = -2;
-        gFx.loadedPresetMtime = -2;
-        gFx.loadedLutMtime = -2;
-    }
     if (!watcherStarted) {
         watcherStarted = true;
         pthread_t t;
@@ -805,20 +1010,19 @@ void checkForChanges() {
     }
 
     // first check / forced reload: look at the files now; otherwise use the watcher's numbers
-    long configMtime = (first || forced) ? mtimeOf(path("config.txt")) : gWatchConfig.load();
-    if (configMtime != gFx.configMtime) {
+    long configMtime = (first || forced || settings) ? mtimeOf(path("config.txt")) : gWatchConfig.load();
+    if (!first && !forced && !settings && configMtime != gFx.configMtime)
+        configMtime = mtimeOf(path("config.txt")); // watcher may still report a pre-edit timestamp
+    if (forced || settings || configMtime != gFx.configMtime) {
         gFx.configMtime = configMtime;
         loadConfig();
     }
     std::string preset = currentPreset();
     int generation = config().generation.load();
-    bool presetFileChanged = (first || forced) ? true : gWatchPreset.load() != gFx.loadedPresetMtime;
-    if (generation != gFx.loadedGeneration || preset != gFx.loadedPreset || presetFileChanged) {
-        if (generation != gFx.loadedGeneration || preset != gFx.loadedPreset || first || forced ||
-            mtimeOf(path(preset + ".frag")) != gFx.loadedPresetMtime) {
-            loadPreset(preset);
-        }
-    }
+    // A menu reload also covers same-timestamp edits. Compare source before relinking.
+    if (first || forced || preset != gFx.loadedPreset ||
+        (gWatchPreset.load() != gFx.loadedPresetMtime &&
+         mtimeOf(path(preset + ".frag")) != gFx.loadedPresetMtime)) loadPreset(preset);
     std::string lut = currentLut();
     bool lutFileChanged = !lut.empty() && ((first || forced) || gWatchLut.load() != gFx.loadedLutMtime);
     if (lut != gFx.loadedLut || (lutFileChanged && mtimeOf(path(lut)) != gFx.loadedLutMtime)) {
@@ -1021,16 +1225,17 @@ void targetFormats(GLint fbo, GLenum &color, GLenum &depth) {
     }
     AttachmentInfo c = readAttachment(GL_COLOR_ATTACHMENT0);
     color = c.internal && transferFormat(c.internal, f, t) ? c.internal : GL_RGBA8;
+    if (!useDepth()) { depth = 0; return; }
     AttachmentInfo d = readAttachment(GL_DEPTH_ATTACHMENT);
     if (!d.internal) d = readAttachment(GL_DEPTH_STENCIL_ATTACHMENT);
     depth = d.internal && transferFormat(d.internal, f, t) ? d.internal : 0;
 }
 
-bool ensureSceneTarget(GLint width, GLint height, bool mips, GLenum internal) {
+bool allocateColor(Target &t, GLint width, GLint height, bool mips, GLenum internal) {
     GLenum format = GL_RGBA, type = GL_UNSIGNED_BYTE;
-    transferFormat(internal, format, type);
-    Target &t = gFx.scene;
-    if (width == t.width && height == t.height && mips == gFx.sceneHasMips && internal == gFx.sceneFormat) return true;
+    if (internal == GL_RG8) format = GL_RG;
+    else transferFormat(internal, format, type);
+    t.width = t.height = 0;
     glBindTexture(GL_TEXTURE_2D, t.texture);
     GLint levels = 1;
     if (mips) {
@@ -1055,6 +1260,14 @@ bool ensureSceneTarget(GLint width, GLint height, bool mips, GLenum internal) {
     }
     t.width = width;
     t.height = height;
+    return true;
+}
+
+bool ensureSceneTarget(GLint width, GLint height, bool mips, GLenum internal) {
+    const Target &t = gFx.scene;
+    if (t.width == width && t.height == height && mips == gFx.sceneHasMips && internal == gFx.sceneFormat)
+        return true;
+    if (!allocateColor(gFx.scene, width, height, mips, internal)) return false;
     gFx.sceneHasMips = mips;
     gFx.sceneFormat = internal;
     return true;
@@ -1082,6 +1295,8 @@ bool ensureDepthTarget(GLint width, GLint height, GLenum internal) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_NONE);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gFx.depthFbo);
+    if (attachment == GL_DEPTH_ATTACHMENT)
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
     glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, attachment, GL_TEXTURE_2D, gFx.depthTexture, 0);
     GLenum none = GL_NONE;
     glDrawBuffers(1, &none);
@@ -1108,12 +1323,16 @@ bool ensureBloomTargets(GLint width, GLint height) {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, level.fbo);
         glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, level.texture, 0);
+        if (glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+            gFx.bloom[0].width = 0; // do not cache partial allocations
+            return false;
+        }
         level.width = w;
         level.height = h;
         w = std::max(1, w / 2);
         h = std::max(1, h / 2);
     }
-    return glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    return true;
 }
 
 
@@ -1122,47 +1341,145 @@ void drawFullscreen() {
     glDrawArrays(GL_TRIANGLES, 0, 3);
 }
 
-// Anti-aliases the captured scene in place: scene -> fxaa target (FXAA pass) -> blit back
-// into the scene's level 0, so bloom, AO, sky and the preset all see the smoothed image.
-void runFxaa() {
-    if (!config().fxaa || !gFx.fxaaProgram || gFx.fxaaBroken) return;
+// Compile on first use only. Keep edge and weight buffers out of other presets.
+void releaseSmaaTargets(SmaaState &aa) {
+    for (Target *t : {&aa.edges, &aa.weights}) {
+        glDeleteFramebuffers(1, &t->fbo);
+        glDeleteTextures(1, &t->texture);
+        *t = Target{};
+    }
+}
+
+bool initSmaa(SmaaState &aa) {
+    const char *entry[] = {
+        R"(
+void main() {
+    vec4 o[3];
+    SMAAEdgeDetectionVS(vUv,o);
+    fragColor=vec4(SMAALumaEdgeDetectionPS(vUv,o,src),0.0,1.0);
+})",
+        R"(
+void main() {
+    vec4 o[3]; vec2 pixel;
+    SMAABlendingWeightCalculationVS(vUv,pixel,o);
+    fragColor=SMAABlendingWeightCalculationPS(vUv,pixel,o,src,aux,lookupTex,vec4(0.0));
+})",
+        R"(
+void main() {
+    vec4 o;
+    SMAANeighborhoodBlendingVS(vUv,o);
+    fragColor=SMAANeighborhoodBlendingPS(vUv,o,src,aux);
+})"
+    };
+    const std::string common = std::string(R"(#version 300 es
+precision highp float;
+precision highp int;
+precision highp sampler2D;
+in vec2 vUv;
+out vec4 fragColor;
+uniform vec4 metrics;
+uniform sampler2D src, aux, lookupTex;
+#define SMAA_RT_METRICS metrics
+#define SMAA_GLSL_3 1
+#define SMAA_PRESET_HIGH 1
+)") + kSmaaSource;
+    for (int i=0; i<3; ++i) {
+        auto &pass = aa.passes[i];
+        pass.program = linkInternal((common + entry[i]).c_str(), "Enhanced SMAA");
+        if (!pass.program) return false;
+        glUseProgram(pass.program);
+        pass.metrics = glGetUniformLocation(pass.program,"metrics");
+        glUniform1i(glGetUniformLocation(pass.program,"src"),0);
+        glUniform1i(glGetUniformLocation(pass.program,"aux"),1);
+        glUniform1i(glGetUniformLocation(pass.program,"lookupTex"),2);
+    }
+    aa.area = makeTexture2D(GL_RG8,AREATEX_WIDTH,AREATEX_HEIGHT,GL_RG,GL_UNSIGNED_BYTE,areaTexBytes,GL_LINEAR);
+    aa.search = makeTexture2D(GL_R8,SEARCHTEX_WIDTH,SEARCHTEX_HEIGHT,GL_RED,GL_UNSIGNED_BYTE,searchTexBytes,GL_LINEAR);
+    return aa.area && aa.search && glGetError() == GL_NO_ERROR;
+}
+
+bool runSmaa(Target &src, Target &out) {
+    auto &aa = gFx.smaa;
+    if (!aa.area && !initSmaa(aa)) return false;
+    for (Target *t : {&aa.edges, &aa.weights}) {
+        if (!t->texture) {
+            glGenTextures(1,&t->texture);
+            glGenFramebuffers(1,&t->fbo);
+        }
+        if ((t->width != src.width || t->height != src.height) &&
+            !allocateColor(*t,src.width,src.height,false,t == &aa.edges ? GL_RG8 : GL_RGBA8)) return false;
+    }
+    const GLfloat clear[4] = {};
+    auto pass = [&](int i, const Target &target, GLuint input, GLuint aux, GLuint lookup) {
+        const auto &p = aa.passes[i];
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER,target.fbo);
+        glViewport(0,0,src.width,src.height);
+        if (i == 0) glClearBufferfv(GL_COLOR,0,clear); // non-edges are discarded
+        glUseProgram(p.program);
+        glUniform4f(p.metrics,1.f/src.width,1.f/src.height,(float)src.width,(float)src.height);
+        glActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_2D,lookup);
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D,aux);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D,input);
+        drawFullscreen();
+    };
+    pass(0,aa.edges,src.texture,0,0);
+    pass(1,aa.weights,aa.edges.texture,aa.area,aa.search);
+    pass(2,out,src.texture,aa.weights.texture,0);
+    return glGetError() == GL_NO_ERROR;
+}
+
+// Both targets use identical filtering, wrapping and mip storage. Swap ownership
+// after FXAA so all downstream consumers see its result without a full-size blit.
+void runSpatialAA() {
+    bool smaa = gFx.enhanced && config().enhancedSmaa && config().fxaa && !gFx.smaa.failed;
+    if (!smaa && gFx.smaa.edges.texture) releaseSmaaTargets(gFx.smaa);
+    if (!config().fxaa || (!smaa && (!gFx.fxaaProgram || gFx.fxaaBroken))) return;
     Target &s = gFx.scene;
     Target &t = gFx.fxaa;
-    if (t.width != s.width || t.height != s.height || gFx.fxaaFormat != gFx.sceneFormat) {
-        GLenum format = GL_RGBA, type = GL_UNSIGNED_BYTE;
-        transferFormat(gFx.sceneFormat, format, type);
-        glBindTexture(GL_TEXTURE_2D, t.texture);
-        glTexImage2D(GL_TEXTURE_2D, 0, gFx.sceneFormat, s.width, s.height, 0, format, type, nullptr);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t.fbo);
-        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.texture, 0);
-        if (glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
-            LOGE("fxaa framebuffer incomplete, fxaa disabled for this context");
+    if (t.width != s.width || t.height != s.height || gFx.fxaaFormat != gFx.sceneFormat ||
+        gFx.fxaaHasMips != gFx.sceneHasMips) {
+        if (!allocateColor(t, s.width, s.height, gFx.sceneHasMips, gFx.sceneFormat)) {
             gFx.fxaaBroken = true;
             return;
         }
-        t.width = s.width;
-        t.height = s.height;
         gFx.fxaaFormat = gFx.sceneFormat;
-        LOGI("fxaa enabled at %dx%d", t.width, t.height);
+        gFx.fxaaHasMips = gFx.sceneHasMips;
+        LOGI("Spatial AA output %dx%d, mips=%d", t.width, t.height, gFx.sceneHasMips);
     }
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t.fbo);
     glViewport(0, 0, t.width, t.height);
+    if (smaa) {
+        if (runSmaa(s,t)) {
+            std::swap(s,t);
+            return;
+        }
+        LOGW("SMAA unavailable, falling back to FXAA");
+        gFx.smaa.failed = true;
+        releaseSmaaTargets(gFx.smaa);
+        for (auto &p : gFx.smaa.passes) if (p.program) glDeleteProgram(p.program);
+        glDeleteTextures(1, &gFx.smaa.area);
+        glDeleteTextures(1, &gFx.smaa.search);
+        while (glGetError() != GL_NO_ERROR) {}
+        if (!gFx.fxaaProgram || gFx.fxaaBroken) return;
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER,t.fbo);
+        glViewport(0,0,t.width,t.height);
+    }
     glUseProgram(gFx.fxaaProgram);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, s.texture);
     glUniform1i(gFx.fxaaSrc, 0);
     glUniform2f(gFx.fxaaTexel, 1.0f / s.width, 1.0f / s.height);
     drawFullscreen();
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, t.fbo);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s.fbo);
-    glBlitFramebuffer(0, 0, t.width, t.height, 0, 0, s.width, s.height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
     GLenum err = glGetError();
     if (err != GL_NO_ERROR) {
         LOGE("fxaa pass failed (0x%x), fxaa disabled for this context", err);
         gFx.fxaaBroken = true;
+        return;
     }
+    std::swap(s, t);
 }
 
 // Temporal AA (anti-shimmer): scene + taa[prev] -> taa[next] -> blit back into the scene.
@@ -1244,9 +1561,9 @@ void bloomPass(GLuint program, GLint srcLoc, GLint texelLoc, GLuint src, GLint s
     drawFullscreen();
 }
 
-void runBloom() {
-    if (!gFx.bloomPrefilter || !gFx.bloomDown || !gFx.bloomUp) return;
-    if (!ensureBloomTargets(gFx.scene.width, gFx.scene.height)) return;
+bool runBloom() {
+    if (!gFx.bloomPrefilter || !gFx.bloomDown || !gFx.bloomUp) return false;
+    if (!ensureBloomTargets(gFx.scene.width, gFx.scene.height)) return false;
     glUseProgram(gFx.bloomPrefilter);
     glUniform1f(gFx.preThreshold, config().bloomThreshold.load());
     bloomPass(gFx.bloomPrefilter, gFx.preSrc, gFx.preTexel, gFx.scene.texture, gFx.scene.width, gFx.scene.height,
@@ -1265,6 +1582,51 @@ void runBloom() {
         bloomPass(gFx.bloomUp, gFx.upSrc, gFx.upTexel, src.texture, src.width, src.height, gFx.bloom[i - 1]);
     }
     glDisable(GL_BLEND);
+    return true;
+}
+
+GLuint fogStep(const ZoneFog &fog, int fbo, int width, int height, double now) {
+    if (!fog.mode || gFx.gridFailed || gFx.uFogStep<0) {
+        gFx.gridAt=0;
+        return gFx.black2d;
+    }
+    if (!gFx.fogStepProgram) {
+        GLuint p=gFx.fogStepProgram=linkInternal(kFogStepShader,"fog projection check");
+        if (!p) { gFx.gridFailed=true; return gFx.black2d; }
+        gFx.gridDepth=glGetUniformLocation(p,"uDepth");
+        gFx.gridPrevious=glGetUniformLocation(p,"uPrevious");
+        gFx.gridInvClip=glGetUniformLocation(p,"uInvClip");
+        gFx.gridContinue=glGetUniformLocation(p,"uContinue");
+        glActiveTexture(GL_TEXTURE0);
+        for(auto &t:gFx.fogGrid) {
+            glGenTextures(1,&t.texture);
+            glGenFramebuffers(1,&t.fbo);
+            if (!allocateColor(t,9,6,false,GL_RGBA8)) {
+                gFx.gridFailed=true;
+                return gFx.black2d;
+            }
+        }
+    }
+    const bool valid=gFx.gridAt>0 && now-gFx.gridAt<0.12 && gFx.gridOwner==fog.regionOwner &&
+        gFx.fogGridW==width && gFx.fogGridH==height && gFx.fogGridFbo==fbo;
+    auto &next=gFx.fogGrid[gFx.fogGridIndex^1];
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER,next.fbo);
+    glViewport(0,0,9,6);
+    glUseProgram(gFx.fogStepProgram);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D,gFx.depthTexture);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D,gFx.fogGrid[gFx.fogGridIndex].texture);
+    glUniform1i(gFx.gridDepth,0);
+    glUniform1i(gFx.gridPrevious,1);
+    glUniform2f(gFx.gridInvClip,1.f/gFx.frameNear,1.f/gFx.frameFar);
+    glUniform1i(gFx.gridContinue,valid);
+    drawFullscreen();
+    gFx.gridAt=now;
+    gFx.gridOwner=fog.regionOwner;
+    gFx.fogGridW=width; gFx.fogGridH=height; gFx.fogGridFbo=fbo;
+    gFx.fogGridIndex^=1;
+    return next.texture;
 }
 
 void runSky(bool depthValid) {
@@ -1330,7 +1692,7 @@ bool runAo(bool depthValid) {
 }
 
 void captureDepth(GLint fbo, GLint x, GLint y, GLint w, GLint h, GLenum internal) {
-    if (!config().depthEffects) return;
+    if (!useDepth()) return;
     if (!ensureDepthTarget(w, h, internal)) return;
     while (glGetError() != GL_NO_ERROR) {}
     glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
@@ -1343,6 +1705,9 @@ void captureDepth(GLint fbo, GLint x, GLint y, GLint w, GLint h, GLenum internal
         gFx.depthBroken = true;
         return;
     }
+    // Save the projection together with the successful blit, before a
+    // later camera can overwrite the uniforms on the same framebuffer.
+    gFx.capturedClip=projectionForDepth(fbo);
     gFx.depthCapturedThisFrame = true;
 }
 
@@ -1414,14 +1779,86 @@ bool ensureContext() {
     if (gFx.context != context) {
         gFx = FxState();
         gFx.context = context;
+        bool busy = renderHooksBusy();
+        setRenderHooksBusy(true);
+        SavedState saved{};
+        saved.save();
         gFx.failed = !initResources();
+        saved.restore();
+        setRenderHooksBusy(busy);
+    }
+    if (gFx.retryCaptureAt > 0) {
+        if (nowSec() < gFx.retryCaptureAt) return false;
+        gFx.retryCaptureAt = 0;
+        gFx.surfaceKnown = false;
+        gFx.consecutiveFailures = 0;
+        gFx.taaValid = false;
+        gFx.scene.width = gFx.depthWidth = gFx.fxaa.width = 0;
+        gFx.depthBroken = gFx.fxaaBroken = false;
     }
     return !gFx.failed;
+}
+
+// Interpolate parameters rather than depth or frame history: walking and
+// turning still use current geometry. Never blend across a zone change.
+ZoneFog smoothZone(ZoneFog f, double now) {
+    const ZoneFog &prev=gFx.visualFog;
+    double dt=now-gFx.lastFogAt;
+    if (f.mode>0 && prev.mode==f.mode && prev.regionOwner==f.regionOwner &&
+        dt>=0 && dt<0.6 && prev.expires>now) {
+        float k=1.f-std::exp(-float(std::min(dt,0.05))/0.30f);
+        auto approach=[k](float a,float b) { return a+(b-a)*k; };
+        f.start=approach(prev.start,f.start);
+        f.end=approach(prev.end,f.end);
+        f.density=approach(prev.density,f.density);
+        for (int i=0;i<3;++i) f.rgb[i]=approach(prev.rgb[i],f.rgb[i]);
+    }
+    gFx.visualFog=f;
+    gFx.lastFogAt=now;
+    return f;
+}
+
+// The clip planes that belong to the captured depth -> frameNear / frameFar. False: only the fallback is known.
+bool chooseClip(bool depthValid, bool beforeUi, GLint fbo, double start) {
+    auto clip=depthValid ? gFx.capturedClip : ClipPlanes{};
+    int source=clip.nearZ>0 ? 1 : 0;
+    if (!source && depthValid && zoneDepth() && beforeUi) {
+        std::lock_guard<std::mutex> guard(cameraLock);
+        if (sceneCamera.clip.nearZ>0 && start-sceneCamera.at<0.35) {
+            clip=sceneCamera.clip;
+            source=2;
+        }
+    }
+    if (clip.nearZ>0) {
+        gFx.lastSceneClip=clip;
+        gFx.lastSceneFbo=fbo;
+        gFx.lastSceneAt=start;
+    } else if (depthValid && gFx.lastSceneFbo==fbo && start-gFx.lastSceneAt<0.5) {
+        // Unity can skip unchanged uniform uploads for a few frames.
+        clip=gFx.lastSceneClip;
+        source=3;
+    }
+    gFx.clipSource=source;
+    bool fromGame=clip.nearZ>0;
+    gFx.frameNear=fromGame ? clip.nearZ : config().cameraNear.load();
+    gFx.frameFar=fromGame ? clip.farZ : config().cameraFar.load();
+    if (!gFx.loggedClipSource && fromGame) {
+        gFx.loggedClipSource = true;
+        LOGI("depth effects use the game's camera clip planes (camera_near/camera_far are a fallback)");
+    }
+    return fromGame;
 }
 
 void processFrame(bool beforeUi, GLint fbo, GLint rx, GLint ry, GLint width, GLint height) {
     if (gFx.processedThisFrame || !ensureContext()) return;
     gFx.processedThisFrame = true;
+    // Still poll the watcher while disabled, without saving GL state every swap.
+    if (!config().enabled && gFx.loadedGeneration >= 0 && !config().forceReload && !config().reloadSettings &&
+        gFx.framesSinceCheck + 1 < kReloadCheckInterval) {
+        ++gFx.framesSinceCheck;
+        gFx.taaValid = false;
+        return;
+    }
     double start = nowSec();
     if (width <= 0 || height <= 0) return;
 
@@ -1433,6 +1870,7 @@ void processFrame(bool beforeUi, GLint fbo, GLint rx, GLint ry, GLint width, GLi
     if (!gFx.surfaceKnown) readSurfaceFormat();
     checkForChanges();
     if (!config().enabled || gFx.program == 0) {
+        gFx.taaValid = false;
         saved.restore();
         setRenderHooksBusy(false);
         return;
@@ -1450,7 +1888,9 @@ void processFrame(bool beforeUi, GLint fbo, GLint rx, GLint ry, GLint width, GLi
              rx, ry, colorFormat, depthFormat, beforeUi ? "before HUD" : "at swap");
     }
 
-    bool mips = config().mipmaps;
+    // Half-resolution bloom uses implicit LOD when sampling the scene.
+    bool bloom = config().bloom && gFx.needsBloom;
+    bool mips = config().mipmaps && (bloom || !gFx.knownPreset || (useDepth() && gFx.needsMips));
     bool ok = ensureSceneTarget(width, height, mips, colorFormat);
     if (ok) {
         glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
@@ -1470,8 +1910,8 @@ void processFrame(bool beforeUi, GLint fbo, GLint rx, GLint ry, GLint width, GLi
         gFx.consecutiveFailures++;
         LOGE("frame capture failed (0x%x) %dx%d, attempt %d", err, width, height, gFx.consecutiveFailures);
         if (gFx.consecutiveFailures >= kMaxConsecutiveFailures) {
-            LOGE("too many failures, effect disabled for this context");
-            gFx.failed = true;
+            LOGE("frame capture paused, retrying in two seconds");
+            gFx.retryCaptureAt = nowSec() + 2.0;
         }
         gFx.scene.width = gFx.scene.height = 0;
         endStage(kStageCapture);
@@ -1484,19 +1924,14 @@ void processFrame(bool beforeUi, GLint fbo, GLint rx, GLint ry, GLint width, GLi
 
     bool useSnapshot = beforeUi && gFx.depthSnapshotFbo == fbo && gFx.depthCapturedThisFrame &&
                        drawsSinceDepthClear(fbo) < gFx.depthSnapshotDraws;
-    if (useSnapshot) gFx.statsSnapshotFrames++;
+    if (gFx.hazeDone && gFx.hazeFbo == fbo && gFx.depthCapturedThisFrame) {}  // runEarlyHaze has this depth already
+    else if (useSnapshot) gFx.statsSnapshotFrames++;
     else if (beforeUi || !gFx.depthFromInvalidate) captureDepth(fbo, rx, ry, width, height, depthFormat);
-    bool depthValid = gFx.depthCapturedThisFrame && !gFx.depthBroken;
+    bool depthValid = useDepth() && gFx.depthCapturedThisFrame && !gFx.depthBroken;
 
-    bool fromGame = config().sceneFbo.load() == fbo && config().sceneNear.load() > 0.0f;
-    gFx.frameNear = fromGame ? config().sceneNear.load() : config().cameraNear.load();
-    gFx.frameFar = fromGame ? config().sceneFar.load() : config().cameraFar.load();
-    if (!gFx.loggedClipSource && fromGame) {
-        gFx.loggedClipSource = true;
-        LOGI("depth effects use the game's camera clip planes (camera_near/camera_far are a fallback)");
-    }
+    chooseClip(depthValid, beforeUi, fbo, start);
 
-    runFxaa();
+    runSpatialAA();
     runTaa();
 
     if (mips) {
@@ -1506,18 +1941,33 @@ void processFrame(bool beforeUi, GLint fbo, GLint rx, GLint ry, GLint width, GLi
     }
     endStage(kStageCapture);
 
-    bool bloom = config().bloom;
     if (bloom) {
         beginStage(kStageBloom);
-        runBloom();
+        bloom = runBloom();
         endStage(kStageBloom);
     }
-    runSky(depthValid);
+    if (gFx.needsSky) runSky(depthValid);
     beginStage(kStageAo);
     bool ao = runAo(depthValid);
     endStage(kStageAo);
 
     beginStage(kStageFinal);
+    ZoneFog f;
+    if (beforeUi && depthValid && zoneDepth()) {
+        std::lock_guard<std::mutex> guard(zoneFogMutex);
+        if (zoneFog.expires>start) {
+            f=zoneFog;
+            if (f.mode==5) f=drawFog.expires>start ? drawFog : ZoneFog{};
+        }
+    }
+    GLuint stepTexture;
+    if (gFx.hazeDone) {  // both advance once per frame
+        f=gFx.hazeFog;
+        stepTexture=gFx.hazeStepTexture;
+    } else {
+        f=smoothZone(f,start);
+        stepTexture=fogStep(f,fbo,width,height,start);
+    }
 
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
     glViewport(rx, ry, width, height);
@@ -1536,6 +1986,11 @@ void processFrame(bool beforeUi, GLint fbo, GLint rx, GLint ry, GLint width, GLi
     glActiveTexture(GL_TEXTURE0 + kUnitSky);
     glBindTexture(GL_TEXTURE_2D, gFx.sky[gFx.skyIndex].texture);
     glUniform1i(gFx.uSky, kUnitSky);
+    if (gFx.uFogStep>=0) {
+        glActiveTexture(GL_TEXTURE0+kUnitFogStep);
+        glBindTexture(GL_TEXTURE_2D,stepTexture);
+        glUniform1i(gFx.uFogStep,kUnitFogStep);
+    }
     glUniform1i(gFx.uTex, kUnitScene);
     glUniform1i(gFx.uBloom, kUnitBloom);
     glUniform1i(gFx.uDepth, kUnitDepth);
@@ -1544,6 +1999,13 @@ void processFrame(bool beforeUi, GLint fbo, GLint rx, GLint ry, GLint width, GLi
     glUniform2f(gFx.uResolution, (float) width, (float) height);
     glUniform1f(gFx.uTime, (float) (nowSec() - gFx.startTime));
     glUniform1f(gFx.uDepthValid, depthValid ? 1.0f : 0.0f);
+    if (gFx.uZoneCurve>=0) {
+        // The haze reaches full strength at the scenery distance, not at the game's short fog end.
+        const float scenery=config().worldTerrainDistance.load();
+        glUniform4f(gFx.uZoneCurve,f.mode,f.start,std::max(f.end,scenery>0 ? scenery : 600.f),f.density);
+        const float none[3]={0,0,0};  // a dark tint makes evenZoneHaze do nothing: the haze is already there
+        glUniform3fv(gFx.uZoneTint,1,gFx.hazeDone ? none : f.rgb);
+    }
     glUniform1f(gFx.uNear, gFx.frameNear);
     glUniform1f(gFx.uFar, gFx.frameFar);
     glUniform1f(gFx.uLutSize, gFx.lutSize);
@@ -1622,6 +2084,8 @@ void endFrame() {
         updateHeatGuard();
         if (config().stats) {
             int n = std::max(gFx.statsFrames, 1);
+            if (gFx.visualFog.mode>0) LOGI("fog applied %.0f %.1f..%.1f clip %.4f..%.1f source %d",
+                gFx.visualFog.mode,gFx.visualFog.start,gFx.visualFog.end,gFx.frameNear,gFx.frameFar,gFx.clipSource);
             char stages[160] = {0};
             size_t len = 0;
             for (int s = 0; s < kStageCount; s++) {
@@ -1629,15 +2093,16 @@ void endFrame() {
                 len += snprintf(stages + len, sizeof(stages) - len, "%s%s %.2f", len ? ", " : "", kStageNames[s],
                                 gFx.stageSum[s] / gFx.stageSamples[s]);
             }
-            LOGI("stats: %.1f fps | effect %s '%s' | cpu %.2f ms gpu %.2f ms (%s) | before-HUD %d%% depth %d%% (saved %d%%) "
+            LOGI("stats: %.1f fps | effect %s '%s' | cpu %.2f ms gpu %.2f ms (%s) | before-HUD %d%% (event %d%%) depth %d%% (saved %d%%) "
                  "| lut %s | battery %.1fC heat level %d",
-                 gFx.statsFrames / elapsed, config().enabled ? "ON" : "OFF", gFx.loadedPreset.c_str(),
+                 gFx.statsFrames / elapsed, config().enabled ? "ON" : "OFF", gFx.activePreset.c_str(),
                  gFx.statsFxTime * 1000.0 / n,
                  gFx.gpuTimeSamples ? gFx.gpuTimeSum / gFx.gpuTimeSamples : -1.0, stages,
-                 gFx.statsUiSplits * 100 / n, gFx.statsDepthFrames * 100 / n, gFx.statsSnapshotFrames * 100 / n,
+                 gFx.statsUiSplits * 100 / n, gFx.statsEventFrames * 100 / n, gFx.statsDepthFrames * 100 / n, gFx.statsSnapshotFrames * 100 / n,
                  gFx.lut ? gFx.loadedLut.c_str() : "none", config().batteryTemp.load(), config().thermalLevel.load());
         }
         gFx.statsStart = now;
+        gFx.statsEventFrames = 0;
         gFx.statsFrames = gFx.statsUiSplits = gFx.statsDepthFrames = gFx.statsSnapshotFrames = 0;
         gFx.statsFxTime = gFx.gpuTimeSum = 0;
         gFx.gpuTimeSamples = 0;
@@ -1647,6 +2112,7 @@ void endFrame() {
         }
     }
     gFx.processedThisFrame = false;
+    gFx.hazeDone = false;
     gFx.depthCapturedThisFrame = false;
     gFx.depthFromInvalidate = false;
     gFx.depthSnapshotFbo = -1;
@@ -1655,15 +2121,20 @@ void endFrame() {
 
 void onSwap() {
     if (!isUnityThread()) return;
-    EGLint width = 0, height = 0;
-    eglQuerySurface(eglGetCurrentDisplay(), eglGetCurrentSurface(EGL_DRAW), EGL_WIDTH, &width);
-    eglQuerySurface(eglGetCurrentDisplay(), eglGetCurrentSurface(EGL_DRAW), EGL_HEIGHT, &height);
     if (textureReplaceActive()) {
         setRenderHooksBusy(true);
         texReplaceFlushMips();  // mipmaps for textures the game rendered into this frame
         setRenderHooksBusy(false);
     }
-    processFrame(false, 0, 0, 0, width, height);
+    if (!gFx.processedThisFrame) {
+        EGLint width = 0, height = 0;
+        EGLDisplay display = eglGetCurrentDisplay();
+        EGLSurface surface = eglGetCurrentSurface(EGL_DRAW);
+        eglQuerySurface(display, surface, EGL_WIDTH, &width);
+        eglQuerySurface(display, surface, EGL_HEIGHT, &height);
+        processFrame(false, 0, 0, 0, width, height);
+    }
+    if (frameUsedRenderEvent()) gFx.statsEventFrames++;
     renderHooksEndFrame();
     if (gFx.context != EGL_NO_CONTEXT) endFrame();
 }
@@ -1688,12 +2159,95 @@ EGLBoolean my_eglSwapBuffersWithDamageKHR(EGLDisplay display, EGLSurface surface
 
 }
 
+bool depthTrackingActive() {
+    return config().enabled && config().depthEffects &&
+           (!tFxState || (!tFxState->processedThisFrame && (tFxState->needsDepth || zoneDepth()) && !tFxState->failed));
+}
+
+bool effectAlreadyProcessed() {
+    return tFxState && tFxState->processedThisFrame;
+}
+
 void runEffectBeforeUi(int fbo, int x, int y, int width, int height) {
     processFrame(true, fbo, x, y, width, height);
 }
 
+// Render thread, between the solid scenery and everything see-through. True: the haze is on the picture.
+bool runEarlyHaze(int fbo, int x, int y, int width, int height) {
+    if (gFx.processedThisFrame || !ensureContext() || gFx.hazeDone || gFx.hazeBroken || !config().depthEffects ||
+        !zoneDepth() || width <= 0 || height <= 0)
+        return false;
+    const double start = nowSec();
+    ZoneFog f;
+    {
+        std::lock_guard<std::mutex> guard(zoneFogMutex);
+        if (zoneFog.expires > start) f = zoneFog;
+    }
+    if (f.mode != 1 || 0.299f * f.rgb[0] + 0.587f * f.rgb[1] + 0.114f * f.rgb[2] < 0.5f) return false;
+    SavedState saved{};
+    saved.save();
+    while (glGetError() != GL_NO_ERROR) {}
+    bool ok = false;
+    if (!gFx.hazeProgram) {
+        GLuint p = gFx.hazeProgram = linkInternal(kHazeShader, "haze");
+        gFx.hazeBroken = !p;
+        if (p) {
+            gFx.hazeDepth = glGetUniformLocation(p, "uDepth");
+            gFx.hazeStep = glGetUniformLocation(p, "uStep");
+            gFx.hazeClip = glGetUniformLocation(p, "uClip");
+            gFx.hazeTint = glGetUniformLocation(p, "uTint");
+        }
+    }
+    if (!gFx.hazeBroken) {
+        if (!gFx.surfaceKnown) readSurfaceFormat();
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+        GLenum colorFormat = 0, depthFormat = 0;
+        targetFormats(fbo, colorFormat, depthFormat);
+        gFx.depthCapturedThisFrame = false;
+        if (depthFormat) captureDepth(fbo, x, y, width, height, depthFormat);
+        if (gFx.depthCapturedThisFrame && !gFx.depthBroken && chooseClip(true, true, fbo, start)) {
+            f = smoothZone(f, start);
+            GLuint step = fogStep(f, fbo, width, height, start);
+            const float scenery = config().worldTerrainDistance.load();
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+            glViewport(x, y, width, height);
+            glUseProgram(gFx.hazeProgram);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, gFx.depthTexture);
+            glActiveTexture(GL_TEXTURE1);
+            glBindTexture(GL_TEXTURE_2D, step);
+            glUniform1i(gFx.hazeDepth, 0);
+            glUniform1i(gFx.hazeStep, 1);
+            glUniform4f(gFx.hazeClip, gFx.frameNear, gFx.frameFar, f.start, std::max(f.end, scenery > 0 ? scenery : 600.f));
+            glUniform3fv(gFx.hazeTint, 1, f.rgb);
+            glEnable(GL_BLEND);
+            glBlendEquation(GL_FUNC_ADD);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
+            drawFullscreen();
+            GLenum err = glGetError();
+            ok = err == GL_NO_ERROR;
+            if (!ok) {
+                LOGE("early haze failed (0x%x), using the late haze", err);
+                gFx.hazeBroken = true;
+            }
+            gFx.hazeDone = true;  // the fog state advanced: processFrame must not advance it again
+            gFx.hazeFbo = fbo;
+            gFx.hazeFog = f;
+            gFx.hazeStepTexture = step;
+            if (ok && !gFx.loggedHaze) {
+                gFx.loggedHaze = true;
+                LOGI("early haze: on, fbo %d %dx%d, before names and other see-through things", fbo, width, height);
+            }
+        }
+    }
+    saved.restore();
+    gFx.statsFxTime += nowSec() - start;
+    return ok;
+}
+
 void captureDepthBeforeClear(int fbo, int sceneDraws) {
-    if (gFx.processedThisFrame || !config().depthEffects || !ensureContext()) return;
+    if (gFx.processedThisFrame || !useDepth() || !ensureContext()) return;
     if (gFx.depthSnapshotFbo == fbo && sceneDraws <= gFx.depthSnapshotDraws) return;
     EGLint width = 0, height = 0;
     eglQuerySurface(eglGetCurrentDisplay(), eglGetCurrentSurface(EGL_DRAW), EGL_WIDTH, &width);
@@ -1725,7 +2279,7 @@ void captureDepthBeforeClear(int fbo, int sceneDraws) {
 }
 
 void captureDepthNow() {
-    if (gFx.processedThisFrame || !config().depthEffects || !ensureContext()) return;
+    if (gFx.processedThisFrame || !useDepth() || !ensureContext()) return;
     EGLint width = 0, height = 0;
     eglQuerySurface(eglGetCurrentDisplay(), eglGetCurrentSurface(EGL_DRAW), EGL_WIDTH, &width);
     eglQuerySurface(eglGetCurrentDisplay(), eglGetCurrentSurface(EGL_DRAW), EGL_HEIGHT, &height);
@@ -1789,6 +2343,11 @@ Java_top_niunaijun_blackbox_closecode_ShaderFxNative_presets(JNIEnv *env, jclass
     std::string out;
     for (const auto &name : fx::listPresets()) out += name + "\n";
     return env->NewStringUTF(out.c_str());
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_top_niunaijun_blackbox_closecode_ShaderFxNative_reloadSettings(JNIEnv *, jclass) {
+    fx::config().reloadSettings = true;
 }
 
 extern "C" JNIEXPORT void JNICALL
