@@ -28,7 +28,11 @@ import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
-import android.widget.Switch;
+import android.widget.CheckBox;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.drawable.StateListDrawable;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -46,15 +50,19 @@ import java.util.Map;
  */
 final class ShaderFxMenu {
     // palette
-    private static final int BG = 0xF20F1216;
-    private static final int CARD = 0xFF181D24;
-    private static final int TEXT = 0xFFE9ECEF;
-    private static final int DIM = 0xFF8D96A0;
-    private static final int ACCENT = 0xFF4FC3F7;
-    private static final int ON_ACCENT = 0xFF06222E;
-    private static final int CHIP = 0xFF242B34;
-    private static final int DIVIDER = 0x14FFFFFF;
+    private static final int BG = 0xFA100F13;
+    private static final int CARD = 0xFF19181C;
+    private static final int TEXT = 0xFFF9EED9;
+    private static final int DIM = 0xFFC5B8A6;
+    private static final int ACCENT = 0xFFFFD473;
+    private static final int ON_ACCENT = 0xFF241810;
+    private static final int CHIP = 0xFF282428;
+    private static final int DIVIDER = 0x42B99C66;
     private static final long WRITE_INTERVAL_MS = 150;
+
+    private static final int BRASS = 0xFFAE8749, RIM = 0xFF625039;
+    private static final Typeface LABEL = Typeface.create("sans-serif-condensed", Typeface.BOLD);
+    private static final Typeface TITLE = Typeface.create("serif", Typeface.BOLD);
 
     // pages
     private static final int GRAPHICS = 0, ADDONS = 1, PLATES = 2, METER = 3, PARTY = 4, EFFECTS = 5, TIMER = 6;
@@ -67,7 +75,7 @@ final class ShaderFxMenu {
     private final Activity activity;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private Dialog dialog;
-    private TextView statsView;
+    private TextView statsView, particleStatus;
     private long lastWrite;
 
     private ShaderFxMenu(Activity activity) {
@@ -93,13 +101,14 @@ final class ShaderFxMenu {
         Window window = dialog.getWindow();
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(BG);
-        bg.setCornerRadius(dp(18));
+        bg.setCornerRadius(dp(6));
+        bg.setStroke(dp(2), BRASS);
         window.setBackgroundDrawable(bg);
         DisplayMetrics dm = activity.getResources().getDisplayMetrics();
         WindowManager.LayoutParams lp = window.getAttributes();
         lp.gravity = Gravity.END | Gravity.CENTER_VERTICAL;
-        lp.width = (int) Math.max(dp(340), Math.max(dm.widthPixels, dm.heightPixels) * 0.36f);
-        lp.height = (int) (Math.min(dm.widthPixels, dm.heightPixels) * 0.94f);
+        lp.width = Math.min(dm.widthPixels - dp(24), (int) Math.max(dp(358), dm.widthPixels * 0.36f));
+        lp.height = (int) (dm.heightPixels * 0.94f);
         lp.x = dp(12);
         lp.dimAmount = 0f;
         window.setAttributes(lp);
@@ -128,16 +137,21 @@ final class ShaderFxMenu {
 
     // ---- frame: header + page ---------------------------------------------------------------------
     private View buildContent() {
-        statsView = null;
+        statsView = particleStatus = null;
         LinearLayout frame = new LinearLayout(activity);
         frame.setOrientation(LinearLayout.VERTICAL);
-        frame.setPadding(dp(16), dp(14), dp(16), dp(10));
+        frame.setPadding(dp(9), dp(8), dp(9), dp(8));
 
         LinearLayout header = new LinearLayout(activity);
         header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(dp(9), dp(3), dp(3), dp(3));
+        header.setBackground(bevel(0xFF51332A, 0xFF22181B, BRASS));
         boolean sub = sPage >= PLATES;
         if (sub) {
             TextView back = text("‹", 26, TEXT);
+            back.setTextColor(ACCENT);
+            back.setMinWidth(dp(38));
+            back.setContentDescription("Back");
             back.setPadding(0, 0, dp(10), dp(2));
             back.setOnClickListener(v -> {
                 if (sPage == TIMER && sTimerEdit != NOT_EDITING) {  // the timer form: back to the list
@@ -149,16 +163,25 @@ final class ShaderFxMenu {
             });
             header.addView(back);
         }
-        TextView title = text(sub ? pageTitle(sPage) : "BlackBox FX", sub ? 18 : 20, TEXT);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
+        TextView title = text(sub ? pageTitle(sPage) : "BlackBox FX", sub ? 17 : 20, ACCENT);
+        title.setTypeface(TITLE);
+        title.setShadowLayer(dp(2), 0, dp(2), 0xFF000000);
         header.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        TextView close = text("✕", 18, DIM);
-        close.setPadding(dp(10), dp(4), dp(2), dp(4));
+        if (sPage == GRAPHICS) {
+            statsView = text("", 13, 0xFF9AD677);
+            statsView.setTypeface(LABEL);
+            statsView.setPadding(dp(4),0,dp(10),0);
+            header.addView(statsView);
+        }
+        TextView close = text("\u00d7", 23, TEXT);
+        close.setGravity(Gravity.CENTER);
+        close.setContentDescription("Close BlackBox FX");
+        close.setBackground(control(true));
         close.setOnClickListener(v -> dialog.dismiss());
-        header.addView(close);
+        header.addView(close, new LinearLayout.LayoutParams(dp(38), dp(38)));
         frame.addView(header);
 
-        if (!sub) frame.addView(tabs(), matchWrap(dp(12), 0));
+        if (!sub) frame.addView(tabs(), matchWrap(dp(5), 0));
 
         if (sPage == EFFECTS) {  // the list scrolls itself
             buildEffectsPage(frame);
@@ -197,15 +220,16 @@ final class ShaderFxMenu {
     private View tabs() {
         LinearLayout bar = new LinearLayout(activity);
         bar.setPadding(dp(3), dp(3), dp(3), dp(3));
-        bar.setBackground(rounded(CHIP, 12));
+        bar.setBackground(bevel(0xFF100F11, 0xFF211E20, RIM));
         String[] names = {"Graphics", "Addons"};
         for (int i = 0; i < names.length; i++) {
             final int page = i;
-            TextView t = text(names[i], 14, sPage == i ? ON_ACCENT : TEXT);
+            TextView t = text(names[i], 14, sPage == i ? ACCENT : DIM);
             t.setGravity(Gravity.CENTER);
-            t.setTypeface(Typeface.DEFAULT_BOLD);
-            t.setPadding(0, dp(7), 0, dp(7));
-            if (sPage == i) t.setBackground(rounded(ACCENT, 10));
+            t.setTypeface(LABEL);
+            t.setSelected(sPage == i);
+            t.setMinHeight(dp(38));
+            t.setBackground(control(sPage == i));
             t.setOnClickListener(v -> { if (sPage != page) go(page); });
             bar.addView(t, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         }
@@ -214,8 +238,7 @@ final class ShaderFxMenu {
 
     // ---- Graphics ---------------------------------------------------------------------------------
     private void buildGraphicsPage(LinearLayout root) {
-        statsView = text("", 12, DIM);
-        root.addView(statsView, matchWrap(dp(10), 0));
+        updateFpsLabel();
         Map<String, String> cfg = ShaderFxFiles.readConfig();
         String preset = cfg.containsKey("preset") ? cfg.get("preset") : ShaderFxNative.currentPreset();
 
@@ -235,6 +258,26 @@ final class ShaderFxMenu {
             ShaderFxFiles.setConfig("target_fps", v);
             ShaderFxNative.reloadSettings();
         });
+
+        LinearLayout particles = card(root, "Particles");
+        boolean active = "1".equals(cfg.get("particle_fx"));
+        toggle(particles, "Enhanced particles", "Glow and softer edges for supported spell and gear effects",
+                active, on -> { setLive("particle_fx", on); rebuild(); });
+        if (active) {
+            particleStatus = note(particles, "Checking for particle draws...");
+            button(particles, "Highlight affected particles in pink for 5 seconds", v -> {
+                if (!ShaderFxNative.isEnabled() || parse(ShaderFxFiles.readConfig().get("particle_strength"),80) <= 0) {
+                    Toast.makeText(activity, "Enable Effects and raise intensity above zero", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                ShaderFxNative.previewParticles();
+                dialog.dismiss();
+            });
+            slider(particles, "Intensity", 0, 100, parse(cfg.get("particle_strength"), 80), 0, "%", true,
+                    v -> ShaderFxFiles.setConfig("particle_strength", Integer.toString(Math.round(v))));
+            toggle(particles, "Shimmer", "Animate the glow within each sprite",
+                    !"0".equals(cfg.get("particle_flow")), on -> setLive("particle_flow", on));
+        }
 
         LinearLayout img = card(root, "Image");
         boolean enhanced = "enhanced".equals(preset);
@@ -342,7 +385,7 @@ final class ShaderFxMenu {
     // ---- Addons -----------------------------------------------------------------------------------
     private void buildAddonsPage(LinearLayout root) {
         Map<String, String> cfg = ShaderFxFiles.readConfig();
-        LinearLayout list = card(root, null);
+        LinearLayout list = card(root, "Addon settings");
         addonRow(list, "Nameplates", "Health bars, names and effects over enemies and players",
                 "addon_nameplates", cfg, PLATES);
         addonRow(list, "Damage meter", "Damage and DPS of you and the players around you", "addon_meter", cfg, METER);
@@ -367,13 +410,17 @@ final class ShaderFxMenu {
         LinearLayout texts = new LinearLayout(activity);
         texts.setOrientation(LinearLayout.VERTICAL);
         TextView n = text(name, 16, TEXT);
-        n.setTypeface(Typeface.DEFAULT_BOLD);
+        n.setTypeface(LABEL);
+        n.setTextColor(ACCENT);
         texts.addView(n);
         texts.addView(text(desc, 12, DIM));
         r.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         TextView gear = text("⚙", 20, DIM);
         gear.setGravity(Gravity.CENTER);
-        gear.setBackground(rounded(CHIP, 10));
+        gear.setBackground(control(false));
+        gear.setTextColor(ACCENT);
+        gear.setContentDescription(name + " settings");
+        texts.setOnClickListener(v -> go(page));
         gear.setOnClickListener(v -> go(page));
         LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(dp(40), dp(36));
         glp.leftMargin = dp(10);
@@ -914,7 +961,7 @@ final class ShaderFxMenu {
     private final class EffectRow extends LinearLayout {
         final ImageView icon = new ImageView(activity);
         final TextView name = text("", 14, TEXT), info = text("", 11, DIM);
-        final Switch sw = new Switch(activity);
+        final CheckBox sw = new RuneCheck();
         Effect effect;
         Map<String, Boolean> choice;
 
@@ -931,7 +978,6 @@ final class ShaderFxMenu {
             t.addView(name);
             t.addView(info);
             addView(t, new LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-            styleSwitch(sw);
             addView(sw);
             sw.setOnCheckedChangeListener((b, on) -> {
                 if (effect == null || choice == null) return;
@@ -1069,8 +1115,19 @@ final class ShaderFxMenu {
     private void updateStats() {
         if (dialog == null || !dialog.isShowing()) return;
         handler.postDelayed(this::updateStats, 1000);
+        updateFpsLabel();
+    }
+
+    private void updateFpsLabel() {
         if (statsView == null) return;
         String[] s = ShaderFxNative.stats().split(";");
+        if (particleStatus != null && s.length >= 13) {
+            String msg = !s[8].equals("0") ? s[9] + " of " + s[8] + " matched draws enhanced this frame" :
+                    s[6].equals("0") && s[12].equals("0") ? "No shader matches yet" : "No supported draw in this frame";
+            particleStatus.setText(msg + "\nPrograms " + s[10] + "   Layouts " + s[11] + "   Linked matches " + s[12]
+                    + "\nSource candidates " + s[5] + "   Matched " + s[6] + "   Rejected " + s[7]);
+            particleStatus.setTextColor(s[9].equals("0") ? ACCENT : 0xFF9AD677);
+        }
         statsView.setText(String.format(Locale.ROOT, "%.0f fps", parse(s.length > 0 ? s[0] : null, 0)));
     }
 
@@ -1084,15 +1141,17 @@ final class ShaderFxMenu {
     // a rounded card with an optional small title above it; rows go inside
     private LinearLayout card(LinearLayout root, String title) {
         if (title != null) {
-            TextView t = text(title.toUpperCase(Locale.ROOT), 11, DIM);
-            t.setTypeface(Typeface.DEFAULT_BOLD);
+            TextView t = text(title.toUpperCase(Locale.ROOT), 13, ACCENT);
+            t.setTypeface(LABEL);
+            t.setPadding(dp(5),0,0,0);
+            t.setShadowLayer(dp(1),0,dp(1),0xFF000000);
             t.setLetterSpacing(0.08f);
-            root.addView(t, matchWrap(dp(16), dp(6)));
+            root.addView(t, matchWrap(dp(11), dp(4)));
         }
         LinearLayout c = new LinearLayout(activity);
         c.setOrientation(LinearLayout.VERTICAL);
         c.setPadding(dp(14), dp(4), dp(14), dp(6));
-        c.setBackground(rounded(CARD, 14));
+        c.setBackground(bevel(0xFF222127, CARD, RIM));
         root.addView(c, matchWrap(title == null ? dp(14) : 0, 0));
         return c;
     }
@@ -1118,23 +1177,70 @@ final class ShaderFxMenu {
         t.addView(text(label, 15, TEXT));
         if (sub != null) t.addView(text(sub, 12, DIM));
         r.addView(t, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        r.addView(switchView(checked, l));
+        CheckBox check = switchView(checked, l);
+        check.setContentDescription(label);
+        r.addView(check);
+        r.setOnClickListener(v -> check.performClick());
     }
 
-    private Switch switchView(boolean checked, BoolListener l) {
-        Switch s = new Switch(activity);
-        styleSwitch(s);
+    private CheckBox switchView(boolean checked, BoolListener l) {
+        CheckBox s = new RuneCheck();
         s.setChecked(checked);
         s.setOnCheckedChangeListener((b, on) -> l.on(on));
         return s;
     }
 
-    private void styleSwitch(Switch s) {
-        if (android.os.Build.VERSION.SDK_INT >= 23) {
-            int[][] states = {{android.R.attr.state_checked}, {}};
-            s.setThumbTintList(new ColorStateList(states, new int[]{ACCENT, 0xFFB0B7BF}));
-            s.setTrackTintList(new ColorStateList(states, new int[]{0x804FC3F7, 0x40FFFFFF}));
+    private final class RuneCheck extends CheckBox {
+        private final Paint ink = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path tick = new Path();
+        private final GradientDrawable empty = bevel(0xFF08080C, 0xFF2D2823, RIM);
+        private final GradientDrawable filled = bevel(0xFF74422A, 0xFF351711, BRASS);
+        RuneCheck() {
+            super(ShaderFxMenu.this.activity);
+            setButtonDrawable(null);
+            setBackground(null);
+            setPadding(0,0,0,0);
+            setMinimumWidth(dp(42));
+            setMinimumHeight(dp(42));
+            ink.setStyle(Paint.Style.STROKE);
+            ink.setStrokeCap(Paint.Cap.ROUND);
+            ink.setStrokeJoin(Paint.Join.ROUND);
+            ink.setStrokeWidth(dp(3));
         }
+        @Override protected void onDraw(Canvas canvas) {
+            int cx=getWidth()/2, cy=getHeight()/2, r=dp(12);
+            GradientDrawable face = isChecked() ? filled : empty;
+            face.setBounds(cx-r,cy-r,cx+r,cy+r);
+            face.draw(canvas);
+            if (isChecked()) {
+                tick.reset();
+                tick.moveTo(cx-dp(6),cy);
+                tick.lineTo(cx-dp(2),cy+dp(5));
+                tick.lineTo(cx+dp(7),cy-dp(6));
+                ink.setColor(ACCENT);
+                canvas.drawPath(tick,ink);
+            }
+            if (isPressed() || isFocused()) {
+                ink.setColor(ACCENT);
+                canvas.drawRect(cx-r,cy-r,cx+r,cy+r,ink);
+            }
+        }
+    }
+
+    private GradientDrawable bevel(int top, int bottom, int edge) {
+        GradientDrawable d = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{top, bottom});
+        d.setCornerRadius(dp(3));
+        d.setStroke(Math.max(1,dp(1)),edge);
+        return d;
+    }
+
+    private StateListDrawable control(boolean active) {
+        StateListDrawable d = new StateListDrawable();
+        d.addState(new int[]{android.R.attr.state_pressed}, bevel(0xFF35221B,0xFF704025,ACCENT));
+        d.addState(new int[]{android.R.attr.state_focused}, bevel(CHIP,CARD,ACCENT));
+        d.addState(new int[]{}, active ? bevel(0xFF87362A,0xFF431615,BRASS) : bevel(0xFF373238,0xFF1A191E,RIM));
+        return d;
     }
 
     private void choice(LinearLayout card, String label, List<String> options, String selected, StringListener l) {
@@ -1229,20 +1335,24 @@ final class ShaderFxMenu {
     }
 
     private void styleChip(TextView c, boolean selected) {
-        c.setBackground(rounded(selected ? ACCENT : CHIP, 14));
-        c.setTextColor(selected ? ON_ACCENT : TEXT);
+        c.setBackground(control(selected));
+        c.setSelected(selected);
+        c.setTypeface(LABEL);
+        c.setTextColor(selected ? ACCENT : TEXT);
     }
 
     private GradientDrawable rounded(int color, float radiusDp) {
         GradientDrawable d = new GradientDrawable();
         d.setColor(color);
-        d.setCornerRadius(dp(radiusDp));
+        d.setCornerRadius(dp(Math.min(radiusDp, 4)));
+        if (color == CHIP) d.setStroke(dp(1), RIM);
         return d;
     }
 
     private TextView text(String s, int sp, int color) {
         TextView t = new TextView(activity);
         t.setText(s);
+        t.setTypeface(Typeface.create("sans-serif-condensed", Typeface.NORMAL));
         t.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
         t.setTextColor(color);
         return t;

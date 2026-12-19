@@ -82,7 +82,11 @@ GLuint boundTexture2D() {
 }
 
 
+std::atomic<unsigned> gStorageGeneration{1};
+
 void my_glTexStorage2D(GLenum target, GLsizei levels, GLenum internal, GLsizei w, GLsizei h) {
+    gStorageGeneration++;
+    freezeNewTexture();
     if (target == GL_TEXTURE_2D && active() && screenSized(w, h)) {
         if (internal == GL_RGB565 && want32Bit()) {
             internal = GL_RGB8;
@@ -103,6 +107,8 @@ void my_glTexStorage2D(GLenum target, GLsizei levels, GLenum internal, GLsizei w
 
 void my_glTexImage2D(GLenum target, GLint level, GLint internal, GLsizei w, GLsizei h, GLint border,
                      GLenum format, GLenum type, const void *data) {
+    gStorageGeneration++;
+    if (level == 0) freezeNewTexture();
     if (target == GL_TEXTURE_2D && level == 0 && data == nullptr && active() && screenSized(w, h)) {
         bool is565 = internal == GL_RGB565 || (format == GL_RGB && type == GL_UNSIGNED_SHORT_5_6_5);
         if (is565 && want32Bit()) {
@@ -293,6 +299,10 @@ bool repairFramebuffer(int fbo) {
     revertFramebuffer(GL_DRAW_FRAMEBUFFER, "unusable during rendering");
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, previous);
     return true;
+}
+
+unsigned textureStorageGeneration() {
+    return orig_glTexStorage2D && orig_glTexImage2D ? gStorageGeneration.load() : 0;
 }
 
 void *rtOrigTexStorage2D() { return (void *) orig_glTexStorage2D; }

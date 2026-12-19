@@ -1,4 +1,5 @@
 #include "Common.h"
+#include "ParticleFx.h"
 
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
@@ -12,6 +13,40 @@ namespace fx {
 thread_local ZoneFog drawFog{};
 namespace {
 
+void (*orig_glShaderSource)(GLuint, GLsizei, const GLchar *const *, const GLint *) = nullptr;
+
+// Unity may compile on a worker context. Inspect only matching GLES fragments.
+// Prepare both modes once so the menu never recompiles a live program.
+void my_glShaderSource(GLuint shader, GLsizei n, const GLchar *const *parts, const GLint *lengths) {
+    auto original = [&] { orig_glShaderSource(shader,n,parts,lengths); };
+    if (!shader || !parts || n<1 || n>64) return original();
+    std::string source;
+    for (int i=0;i<n;++i) {
+        if (!parts[i]) return original();
+        const size_t len = lengths && lengths[i]>=0 ? size_t(lengths[i]) : strlen(parts[i]);
+        if (len>65536-source.size()) return original();
+        source.append(parts[i],len);
+    }
+    if (source.find("SV_Target0")!=std::string::npos) ++config().particleSources;
+    if (!particle::enhance(source)) return original();
+    GLint type=0;
+    glGetShaderiv(shader, GL_SHADER_TYPE, &type);
+    if (type!=GL_FRAGMENT_SHADER) return original();
+    ++config().particleMatches;
+    const char *text=source.c_str();
+    orig_glShaderSource(shader,1,&text,nullptr);
+    // Validate the opt-in variant. On a driver rejection Unity's subsequent
+    // glCompileShader will see the original unmodified source.
+    glCompileShader(shader);
+    GLint ok=0;
+    glGetShaderiv(shader,GL_COMPILE_STATUS,&ok);
+    if (!ok) {
+        ++config().particleRejects;
+        LOGW("Particle FX variant rejected, using original");
+        original();
+    }
+}
+
 void (*orig_glUseProgram)(GLuint) = nullptr;
 void (*orig_glInvalidateFramebuffer)(GLenum, GLsizei, const GLenum *) = nullptr;
 void (*orig_glDiscardFramebufferEXT)(GLenum, GLsizei, const GLenum *) = nullptr;
@@ -19,6 +54,7 @@ void *gSpare[32];
 
 void (*orig_glUniformMatrix4fv)(GLint,GLsizei,GLboolean,const GLfloat *) = nullptr;
 void (*orig_glUniform4fv)(GLint, GLsizei, const GLfloat *) = nullptr;
+void (*orig_glUniform1fv)(GLint, GLsizei, const GLfloat *) = nullptr;
 
 thread_local GLuint tCurrentProgram = 0;
 thread_local bool tInHook = false;
@@ -29,6 +65,80 @@ void (*orig_glDrawElements)(GLenum, GLsizei, GLenum, const void *) = nullptr;
 void (*orig_glDrawArrays)(GLenum, GLint, GLsizei) = nullptr;
 void (*orig_glDrawElementsInstanced)(GLenum, GLsizei, GLenum, const void *, GLsizei) = nullptr;
 void (*orig_glDrawRangeElements)(GLenum, GLuint, GLuint, GLsizei, GLenum, const void *) = nullptr;
+
+void (*orig_glDrawElementsBaseVertex[3])(GLenum, GLsizei, GLenum, const void *, GLint) = {};
+void (*orig_glDrawElementsInstancedBaseVertex[3])(GLenum, GLsizei, GLenum, const void *, GLsizei, GLint) = {};
+void (*orig_glDrawArraysInstanced)(GLenum, GLint, GLsizei, GLsizei) = nullptr;
+void (*orig_glEnable)(GLenum) = nullptr;
+void (*orig_glDisable)(GLenum) = nullptr;
+void (*orig_glDepthMask)(GLboolean) = nullptr;
+void (*orig_glBlendFunc)(GLenum, GLenum) = nullptr;
+void (*orig_glBlendFuncSeparate)(GLenum, GLenum, GLenum, GLenum) = nullptr;
+void (*orig_glBlendFuncSeparatei)(GLuint, GLenum, GLenum, GLenum, GLenum) = nullptr;
+void (*orig_glBlendEquation)(GLenum) = nullptr;
+void (*orig_glBlendEquationSeparate)(GLenum, GLenum) = nullptr;
+void (*orig_glBlendEquationi)(GLuint, GLenum) = nullptr;
+void (*orig_glBlendEquationSeparatei)(GLuint, GLenum, GLenum) = nullptr;
+
+// The blend and depth state as last set on this thread, so a particle draw needn't ask the driver.
+struct DrawState {
+    enum { kBlend = 1, kDepth = 2, kWrites = 4, kFunc = 8, kEquation = 16, kAll = 31 };
+    unsigned known = 0;
+    bool blend = false, depth = false, writes = true;
+    GLint src = 0, dst = 0, sa = 0, da = 0, eq = 0;
+    void query() {
+        blend = glIsEnabled(GL_BLEND);
+        depth = glIsEnabled(GL_DEPTH_TEST);
+        GLboolean w = GL_TRUE;
+        glGetBooleanv(GL_DEPTH_WRITEMASK, &w);
+        writes = w;
+        glGetIntegerv(GL_BLEND_SRC_RGB, &src);
+        glGetIntegerv(GL_BLEND_DST_RGB, &dst);
+        glGetIntegerv(GL_BLEND_SRC_ALPHA, &sa);
+        glGetIntegerv(GL_BLEND_DST_ALPHA, &da);
+        glGetIntegerv(GL_BLEND_EQUATION_RGB, &eq);
+        known = kAll;
+    }
+    bool same(const DrawState &o) const {
+        return blend == o.blend && depth == o.depth && writes == o.writes && src == o.src && dst == o.dst &&
+               sa == o.sa && da == o.da && eq == o.eq;
+    }
+};
+thread_local DrawState tState;
+
+void noteCap(GLenum cap, bool on) {
+    if (cap == GL_BLEND) { tState.blend = on; tState.known |= DrawState::kBlend; }
+    else if (cap == GL_DEPTH_TEST) { tState.depth = on; tState.known |= DrawState::kDepth; }
+}
+void my_glEnable(GLenum cap) { noteCap(cap, true); orig_glEnable(cap); }
+void my_glDisable(GLenum cap) { noteCap(cap, false); orig_glDisable(cap); }
+void my_glDepthMask(GLboolean on) {
+    tState.writes = on;
+    tState.known |= DrawState::kWrites;
+    orig_glDepthMask(on);
+}
+void noteFunc(GLenum s, GLenum d, GLenum sa, GLenum da) {
+    tState.src = (GLint) s; tState.dst = (GLint) d; tState.sa = (GLint) sa; tState.da = (GLint) da;
+    tState.known |= DrawState::kFunc;
+}
+void my_glBlendFunc(GLenum s, GLenum d) { noteFunc(s, d, s, d); orig_glBlendFunc(s, d); }
+void my_glBlendFuncSeparate(GLenum s, GLenum d, GLenum sa, GLenum da) {
+    noteFunc(s, d, sa, da);
+    orig_glBlendFuncSeparate(s, d, sa, da);
+}
+void noteEquation(GLenum rgb) { tState.eq = (GLint) rgb; tState.known |= DrawState::kEquation; }
+void my_glBlendEquation(GLenum e) { noteEquation(e); orig_glBlendEquation(e); }
+void my_glBlendEquationSeparate(GLenum rgb, GLenum a) { noteEquation(rgb); orig_glBlendEquationSeparate(rgb, a); }
+// Per-target versions: ask the driver again at the next particle draw.
+void my_glBlendFuncSeparatei(GLuint i, GLenum s, GLenum d, GLenum sa, GLenum da) {
+    tState.known &= ~DrawState::kFunc;
+    orig_glBlendFuncSeparatei(i, s, d, sa, da);
+}
+void my_glBlendEquationi(GLuint i, GLenum e) { tState.known &= ~DrawState::kEquation; orig_glBlendEquationi(i, e); }
+void my_glBlendEquationSeparatei(GLuint i, GLenum rgb, GLenum a) {
+    tState.known &= ~DrawState::kEquation;
+    orig_glBlendEquationSeparatei(i, rgb, a);
+}
 
 constexpr int kMaxTrackedFbo = 64;
 constexpr int kSceneDrawsForSnapshot = 8;
@@ -55,8 +165,14 @@ int &drawCount(GLuint fbo) {
 
 // Only my_glUseProgram on a Unity thread sets this thread-local ID. Checking
 // it first avoids another thread-name lookup for every draw call.
-inline void countDraw() {
-    if (tCurrentProgram == 0 || tInHook) return;
+thread_local int particleDraws = 0, particleApplied = 0;
+thread_local bool particleBound = false, particleOn = false;
+inline void countDraw(bool scene = true) {
+    if (particleBound && !tInHook) {
+        ++particleDraws;
+        if (particleOn) ++particleApplied;
+    }
+    if (!scene || tCurrentProgram == 0 || tInHook) return;
     ++drawCount(tDrawFbo);
 }
 
@@ -81,26 +197,6 @@ void my_glClear(GLbitfield mask) {
         draws = 0;
     }
     orig_glClear(mask);
-}
-
-void my_glDrawElements(GLenum mode, GLsizei count, GLenum type, const void *indices) {
-    countDraw();
-    orig_glDrawElements(mode, count, type, indices);
-}
-
-void my_glDrawArrays(GLenum mode, GLint first, GLsizei count) {
-    countDraw();
-    orig_glDrawArrays(mode, first, count);
-}
-
-void my_glDrawElementsInstanced(GLenum mode, GLsizei count, GLenum type, const void *indices, GLsizei n) {
-    countDraw();
-    orig_glDrawElementsInstanced(mode, count, type, indices, n);
-}
-
-void my_glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void *indices) {
-    countDraw();
-    orig_glDrawRangeElements(mode, start, end, count, type, indices);
 }
 
 struct ProgramInfo {
@@ -169,9 +265,12 @@ void my_glUniformMatrix4fv(GLint loc, GLsizei count, GLboolean transpose, const 
 // Switch that per-object fog off BEFORE the game's shaders run; evenZoneHaze (ShaderFx.cpp) then adds
 // one haze by depth to everything. Never changes the draw distance. Tracked for every Unity program:
 // Unity uploads a uniform only when it changes, so a missed upload would stay wrong.
+#include "LinkedParticle.h"
+thread_local GLuint skippedCurrent = 0;  // an effect-like shader the particle pass does not support
 struct FogProgram {
+    LinkedParticle particle{};
     bool checked = false, hasParams = false, hasColor = false, pushed = false, alpha = false;
-    GLint params = -1, color = -1;
+    GLint params = -1, color = -1, ember = -1;
     float original[4]{}, rgb[3]{};
 };
 thread_local std::vector<FogProgram> *tFogPrograms = nullptr;
@@ -187,11 +286,14 @@ void trackFogProgram(GLuint program) {
     if (!program) return;
     if (!tFogPrograms) tFogPrograms = new std::vector<FogProgram>();
     EGLContext ctx = eglGetCurrentContext();
-    if (ctx != tFogContext) { tFogPrograms->clear(); tFogContext = ctx; }
+    if (ctx != tFogContext) { tFogPrograms->clear(); tFogContext = ctx; tState.known = 0; }
     if (program >= tFogPrograms->size()) tFogPrograms->resize(program + 64);
     FogProgram &p = (*tFogPrograms)[program];
     if (!p.checked) {
         p.checked = true;
+        p.ember = glGetUniformLocation(program,"bbfxEmber");
+        if (p.ember<0) p.particle.inspect(program);
+        if (p.ember>=0) LOGI("Particle FX program ready: %u",program);
         p.params = glGetUniformLocation(program, "unity_FogParams");
         p.color = glGetUniformLocation(program, "unity_FogColor");
     }
@@ -200,7 +302,13 @@ void trackFogProgram(GLuint program) {
 
 void my_glDeleteProgram(GLuint program) {
     // IDs are reused after a zone change: forget the old uniform locations.
-    if (tFogPrograms && program < tFogPrograms->size()) (*tFogPrograms)[program] = {};
+    if (tFogPrograms && program < tFogPrograms->size() && eglGetCurrentContext()==tFogContext) {
+        GLuint extra=(*tFogPrograms)[program].particle.pass;
+        (*tFogPrograms)[program] = {};
+        if(extra) orig_glDeleteProgram(extra);
+        if(linkedCurrent==program) linkedCurrent=0;
+        if(skippedCurrent==program) skippedCurrent=0;
+    }
     if (tFogProgram == program) tFogProgram = 0;
     orig_glDeleteProgram(program);
 }
@@ -265,7 +373,15 @@ void syncFogPhase() {
     p.alpha = tAlphaPhase;
 }
 
+void my_glUniform1fv(GLint location, GLsizei count, const GLfloat *value) {
+    if (linkedCurrent && !tInHook && location >= 0 && value && count == 1 && tFogPrograms && linkedCurrent < tFogPrograms->size())
+        (*tFogPrograms)[linkedCurrent].particle.noteFloat(location, *value);
+    orig_glUniform1fv(location, count, value);
+}
+
 void my_glUniform4fv(GLint location, GLsizei count, const GLfloat *value) {
+    if (linkedCurrent && !tInHook && location >= 0 && value && count >= 1 && tFogPrograms && linkedCurrent < tFogPrograms->size())
+        (*tFogPrograms)[linkedCurrent].particle.note(location, count, value);
     if (tCurrentProgram != 0 && !tInHook && location >= 0 && value && count >= 1 &&
         tCurrentProgram < tPrograms.size()) {
         ProgramInfo &info = tPrograms[tCurrentProgram];
@@ -358,10 +474,194 @@ void my_glUseProgram(GLuint program) {
         }
         trackFogProgram(program);
         orig_glUseProgram(program);
+        linkedCurrent=program && (*tFogPrograms)[program].particle.program ? program : 0;
+        skippedCurrent=program && (*tFogPrograms)[program].particle.skip ? program : 0;
+        particleBound = particleOn = false;
+        if (program) {
+            const GLint loc=(*tFogPrograms)[program].ember;
+            if (loc>=0) {
+                const Config &cfg=config();
+                const float strength=cfg.enabled && cfg.particles && !effectAlreadyProcessed()
+                    ? cfg.particleStrength.load() : 0.f;
+                particleBound = true;
+                particleOn = strength > 0.f;
+                const bool flow=strength>0 && cfg.particleFlow;
+                const bool mark=particleOn && int64_t(nowSec()*1000)<cfg.particlePreviewUntilMs.load();
+                glUniform3f(loc,strength,flow ? float(fmod(nowSec()*1.9,6.28318530718)) : 0.f,mark ? -1.f : (flow ? 1.f : 0.f));
+            }
+        }
         syncFogPhase();
         return;
     }
     orig_glUseProgram(program);
+}
+
+enum DrawKind { kPlain = 0, kBaseVertex, kInstanced, kArrays, kDrawKinds };
+struct ParticleStats {
+    int frames = 0, drawn[kDrawKinds]{}, skipped[5]{}, looks[5]{}, checks = 0, wrong = 0;
+    double time = 0, since = 0;
+};
+thread_local ParticleStats tParticles;
+thread_local unsigned tParticleChecks = 0;
+thread_local bool tAskDriver = false;  // the tracked state was wrong once: always ask from then on
+
+// Effect-like draws left alone, by reason. Each such shader is described once in the log.
+void countSkipped(GLuint program) {
+    LinkedParticle &p = (*tFogPrograms)[program].particle;
+    if (tState.known != DrawState::kAll) tState.query();
+    if (!tState.blend || tState.writes) return;
+    ++tParticles.skipped[p.skip];
+    if (p.skipLogged) return;
+    p.skipLogged = true;
+    static std::atomic<int> logs{0};
+    if (logs++ >= 40) return;
+    char text[400];
+    int len = 0;
+    GLint n = 0;
+    glGetProgramiv(program, GL_ACTIVE_ATTRIBUTES, &n);
+    for (int i = 0; i < n && i < 8 && len < 300; i++) {
+        char key[64]{};
+        GLint size = 0;
+        GLenum type = 0;
+        glGetActiveAttrib(program, i, sizeof key, nullptr, &size, &type, key);
+        len += snprintf(text + len, sizeof text - len, " %s:%x", key, type);
+    }
+    LOGI("particles: shader %u left alone, reason %d (0 blend, 1 soft, 2 inputs, 3 layout, 4 other names), tint %d, blend %x %x, inputs%s",
+         program, p.skip, p.tint >= 0, tState.src, tState.dst, len ? text : " none");
+}
+
+template<class Draw> void drawParticle(DrawKind kind, GLenum mode, Draw draw) {
+    countDraw(kind == kPlain || kind == kArrays);
+    if(tInHook || (!linkedCurrent && !skippedCurrent) || !tFogPrograms || mode!=GL_TRIANGLES || effectAlreadyProcessed()) return draw();
+    Config &cfg=config();
+    if(!cfg.enabled || !cfg.particles) return draw();
+    if(!linkedCurrent) {
+        if(skippedCurrent<tFogPrograms->size()) countSkipped(skippedCurrent);
+        return draw();
+    }
+    if(linkedCurrent>=tFogPrograms->size()) return draw();
+    FogProgram &f=(*tFogPrograms)[linkedCurrent];
+    LinkedParticle &p=f.particle;
+    if(!p.program || p.failed) return draw();
+    if(tState.known!=DrawState::kAll || tAskDriver) tState.query();
+    const DrawState was=tState;
+    if(!was.blend || !was.depth || was.writes) return draw();
+    int look=-1;
+    if(was.eq==GL_FUNC_ADD) {
+        if(was.src==GL_SRC_ALPHA && (was.dst==GL_ONE || was.dst==GL_ONE_MINUS_SRC_ALPHA))
+            look=p.lightning ? LinkedParticle::kLightning : LinkedParticle::kNormal;
+        else if(was.src==GL_ONE && !p.lightning) {
+            if(was.dst==GL_ONE_MINUS_SRC_COLOR && p.tint<0) look=LinkedParticle::kSoft;
+            else if(was.dst==GL_ONE_MINUS_SRC_ALPHA) look=p.tint>=0 ? LinkedParticle::kAddMultiply : LinkedParticle::kPremultiplied;
+        }
+    }
+    if(look<0) {  // darkening and unknown blends stay as the game draws them
+        countSkipped(linkedCurrent);
+        return draw();
+    }
+    ++particleDraws;
+    const float strength=cfg.particleStrength.load();
+    if(strength<=0) return draw();
+    const double now=nowSec();
+    tInHook=true;
+    if(!p.pass && !p.build()) {tInHook=false;return draw();}
+    if(p.known!=p.wanted() || tAskDriver) p.query();
+    if(p.sampler<0) glGetUniformiv(p.program,p.tex,&p.sampler);
+    if(!tAskDriver && (++tParticleChecks & 511)==0) {  // now and then, compare with the driver
+        DrawState real;
+        real.query();
+        LinkedParticle copy=p;
+        copy.query();
+        ++tParticles.checks;
+        if(!real.same(was) || !copy.sameInputs(p)) {
+            ++tParticles.wrong;
+            tAskDriver=true;
+            LOGW("particles: tracked state differs from the driver, asking it from now on");
+            tState=real;
+            tInHook=false;
+            return draw();
+        }
+    }
+    const bool mark=int64_t(now*1000)<cfg.particlePreviewUntilMs.load();
+    float fog[4]={0,0,0,1};
+    if(f.hasParams && f.params>=0) {
+        float used[4];
+        if(!pushedFog(f,used)) memcpy(used,f.original,sizeof used);
+        if(used[2]<0 && std::isfinite(used[2]) && std::isfinite(used[3])) memcpy(fog,used,sizeof fog);
+    }
+    if(!mark) draw();
+    orig_glUseProgram(p.pass);
+    glUniformMatrix4fv(p.modelOut,1,GL_FALSE,p.m);glUniformMatrix4fv(p.vpOut,1,GL_FALSE,p.v);
+    glUniform4fv(p.stOut,1,p.stIn);
+    float tint[4];
+    for(int i=0;i<4;++i) tint[i]=p.lightning ? p.boltIn[i]*p.brightIn*p.fadeIn*4.f : p.tintIn[i];
+    glUniform4fv(p.tintOut,1,tint);
+    glUniform1f(p.lookOut,(float)look);
+    glUniform1f(p.rampOut,p.lightning && p.fade>=0 ? 1.f : 0.f);
+    glUniform2f(p.fogOut,fog[2],fog[3]);
+    glUniform1i(p.texOut,p.sampler);
+    glUniform3f(p.fxOut,strength,float(fmod(now*1.9,6.28318530718)),mark?-1.f:(cfg.particleFlow?1.f:0.f));
+    const GLenum from=mark || look==LinkedParticle::kNormal || look==LinkedParticle::kLightning ? GL_SRC_ALPHA :
+                      look==LinkedParticle::kSoft ? GL_ONE_MINUS_DST_COLOR : GL_ONE;
+    glBlendFuncSeparate(from,mark?GL_ONE_MINUS_SRC_ALPHA:GL_ONE,GL_ZERO,GL_ONE);
+    draw();
+    glBlendFuncSeparate(was.src,was.dst,was.sa,was.da);
+    orig_glUseProgram(p.program);
+    ++particleApplied;
+    ++tParticles.drawn[kind];
+    ++tParticles.looks[look];
+    tInHook=false;
+    tParticles.time+=nowSec()-now;
+}
+
+void particlesEndFrame() {
+    ParticleStats &s = tParticles;
+    const double now = nowSec();
+    if (s.since == 0) s.since = now;
+    s.frames++;
+    if (now - s.since < 5) return;
+    if (config().particles && config().stats) {
+        const float n = (float) s.frames;
+        LOGI("particles: enhanced per frame: plain %.1f, base vertex %.1f, instanced %.1f, arrays %.1f | left alone: soft %.1f, "
+             "inputs %.1f, layout %.1f, blend %.1f, other %.1f | looks: normal %.1f soft %.1f premultiplied %.1f add-multiply %.1f lightning %.1f | "
+             "%.2f ms per frame | state checks %d, wrong %d",
+             s.drawn[kPlain] / n, s.drawn[kBaseVertex] / n, s.drawn[kInstanced] / n, s.drawn[kArrays] / n,
+             s.skipped[1] / n, s.skipped[2] / n, s.skipped[3] / n, s.skipped[0] / n, s.skipped[4] / n,
+             s.looks[0] / n, s.looks[1] / n, s.looks[2] / n, s.looks[3] / n, s.looks[4] / n, s.time * 1000 / n, s.checks, s.wrong);
+    }
+    s = {};
+    s.since = now;
+}
+
+void my_glDrawElements(GLenum mode, GLsizei count, GLenum type, const void *indices) {
+    drawParticle(kPlain, mode, [&]{ orig_glDrawElements(mode, count, type, indices); });
+}
+
+void my_glDrawArrays(GLenum mode, GLint first, GLsizei count) {
+    drawParticle(kArrays, mode, [&]{ orig_glDrawArrays(mode, first, count); });
+}
+
+void my_glDrawElementsInstanced(GLenum mode, GLsizei count, GLenum type, const void *indices, GLsizei n) {
+    drawParticle(kPlain, mode, [&]{ orig_glDrawElementsInstanced(mode, count, type, indices, n); });
+}
+
+void my_glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void *indices) {
+    drawParticle(kPlain, mode, [&]{ orig_glDrawRangeElements(mode, start, end, count, type, indices); });
+}
+
+// Unity draws everything that sits further along in a shared buffer with these: most particles.
+// The core, OES and EXT names are kept apart, since a device may implement only one of them.
+template<int N> void my_glDrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type, const void *indices, GLint base) {
+    drawParticle(kBaseVertex, mode, [&]{ orig_glDrawElementsBaseVertex[N](mode, count, type, indices, base); });
+}
+
+template<int N> void my_glDrawElementsInstancedBaseVertex(GLenum mode, GLsizei count, GLenum type, const void *indices,
+                                                          GLsizei n, GLint base) {
+    drawParticle(kInstanced, mode, [&]{ orig_glDrawElementsInstancedBaseVertex[N](mode, count, type, indices, n, base); });
+}
+
+void my_glDrawArraysInstanced(GLenum mode, GLint first, GLsizei count, GLsizei n) {
+    drawParticle(kInstanced, mode, [&]{ orig_glDrawArraysInstanced(mode, first, count, n); });
 }
 
 bool discardsWindowDepth(GLenum target, GLsizei count, const GLenum *attachments) {
@@ -396,6 +696,26 @@ void my_glDiscardFramebufferEXT(GLenum target, GLsizei count, const GLenum *atta
     orig_glDiscardFramebufferEXT(target, count, attachments);
 }
 
+void (*orig_glBindBuffer)(GLenum, GLuint) = nullptr;
+void (*orig_glDeleteBuffers)(GLsizei, const GLuint *) = nullptr;
+thread_local EGLContext tUnpackContext = EGL_NO_CONTEXT;
+thread_local GLint tUnpackBuffer = -1;  // -1: not known yet
+
+void my_glBindBuffer(GLenum target, GLuint buffer) {
+    if (target == GL_PIXEL_UNPACK_BUFFER) {
+        tUnpackContext = eglGetCurrentContext();
+        tUnpackBuffer = (GLint) buffer;
+    }
+    orig_glBindBuffer(target, buffer);
+}
+
+void my_glDeleteBuffers(GLsizei n, const GLuint *buffers) {
+    if (tUnpackBuffer > 0 && buffers && tUnpackContext == eglGetCurrentContext())
+        for (GLsizei i = 0; i < n; i++)
+            if ((GLint) buffers[i] == tUnpackBuffer) tUnpackBuffer = 0;  // deleting a bound buffer unbinds it
+    orig_glDeleteBuffers(n, buffers);
+}
+
 void hookAll(const char *name, void *replacement, void **orig, int &spare) {
     void *addresses[] = {findSymbol("libGLESv3.so", name), findSymbol("libGLESv2.so", name),
                          (void *) eglGetProcAddress(name)};
@@ -406,6 +726,16 @@ void hookAll(const char *name, void *replacement, void **orig, int &spare) {
     }
 }
 
+}
+
+int unpackBufferBinding() {
+    EGLContext context = eglGetCurrentContext();
+    if (orig_glBindBuffer && orig_glDeleteBuffers && tUnpackBuffer >= 0 && tUnpackContext == context) return tUnpackBuffer;
+    GLint buffer = 0;
+    glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &buffer);
+    tUnpackContext = context;
+    tUnpackBuffer = buffer;
+    return buffer;
 }
 
 ClipPlanes projectionForDepth(int fbo) {
@@ -455,6 +785,10 @@ void onWorldCameraEvent(int eventId) {
 bool frameUsedRenderEvent() { return tEventThisFrame; }
 
 void renderHooksEndFrame() {
+    config().particleDraws = particleDraws;
+    config().particleApplied = particleApplied;
+    particleDraws = particleApplied = 0;
+    particlesEndFrame();
     tEventLastFrame = tEventThisFrame;
     tEventThisFrame = false;
     tAlphaPhase = false;
@@ -468,6 +802,7 @@ void setRenderHooksBusy(bool busy) { tInHook = busy; }
 
 void installRenderHooks() {
     int spare = 0;
+    hookAll("glShaderSource", (void *) my_glShaderSource, (void **) &orig_glShaderSource, spare);
     hookAll("glUseProgram", (void *) my_glUseProgram, (void **) &orig_glUseProgram, spare);
     hookAll("glInvalidateFramebuffer", (void *) my_glInvalidateFramebuffer,
             (void **) &orig_glInvalidateFramebuffer, spare);
@@ -476,13 +811,33 @@ void installRenderHooks() {
     hookAll("glDeleteProgram", (void *) my_glDeleteProgram, (void **) &orig_glDeleteProgram, spare);
     hookAll("glUniformMatrix4fv", (void *) my_glUniformMatrix4fv, (void **) &orig_glUniformMatrix4fv, spare);
     hookAll("glUniform4fv", (void *) my_glUniform4fv, (void **) &orig_glUniform4fv, spare);
+    hookAll("glUniform1fv", (void *) my_glUniform1fv, (void **) &orig_glUniform1fv, spare);
     hookAll("glBindFramebuffer", (void *) my_glBindFramebuffer, (void **) &orig_glBindFramebuffer, spare);
+    hookAll("glBindBuffer", (void *) my_glBindBuffer, (void **) &orig_glBindBuffer, spare);
+    hookAll("glDeleteBuffers", (void *) my_glDeleteBuffers, (void **) &orig_glDeleteBuffers, spare);
     hookAll("glClear", (void *) my_glClear, (void **) &orig_glClear, spare);
     hookAll("glDrawElements", (void *) my_glDrawElements, (void **) &orig_glDrawElements, spare);
     hookAll("glDrawArrays", (void *) my_glDrawArrays, (void **) &orig_glDrawArrays, spare);
     hookAll("glDrawElementsInstanced", (void *) my_glDrawElementsInstanced,
             (void **) &orig_glDrawElementsInstanced, spare);
     hookAll("glDrawRangeElements", (void *) my_glDrawRangeElements, (void **) &orig_glDrawRangeElements, spare);
+    hookAll("glDrawElementsBaseVertex", (void *) my_glDrawElementsBaseVertex<0>, (void **) &orig_glDrawElementsBaseVertex[0], spare);
+    hookAll("glDrawElementsInstancedBaseVertex", (void *) my_glDrawElementsInstancedBaseVertex<0>, (void **) &orig_glDrawElementsInstancedBaseVertex[0], spare);
+    hookAll("glDrawElementsBaseVertexOES", (void *) my_glDrawElementsBaseVertex<1>, (void **) &orig_glDrawElementsBaseVertex[1], spare);
+    hookAll("glDrawElementsInstancedBaseVertexOES", (void *) my_glDrawElementsInstancedBaseVertex<1>, (void **) &orig_glDrawElementsInstancedBaseVertex[1], spare);
+    hookAll("glDrawElementsBaseVertexEXT", (void *) my_glDrawElementsBaseVertex<2>, (void **) &orig_glDrawElementsBaseVertex[2], spare);
+    hookAll("glDrawElementsInstancedBaseVertexEXT", (void *) my_glDrawElementsInstancedBaseVertex<2>, (void **) &orig_glDrawElementsInstancedBaseVertex[2], spare);
+    hookAll("glDrawArraysInstanced", (void *) my_glDrawArraysInstanced, (void **) &orig_glDrawArraysInstanced, spare);
+    hookAll("glEnable", (void *) my_glEnable, (void **) &orig_glEnable, spare);
+    hookAll("glDisable", (void *) my_glDisable, (void **) &orig_glDisable, spare);
+    hookAll("glDepthMask", (void *) my_glDepthMask, (void **) &orig_glDepthMask, spare);
+    hookAll("glBlendFunc", (void *) my_glBlendFunc, (void **) &orig_glBlendFunc, spare);
+    hookAll("glBlendFuncSeparate", (void *) my_glBlendFuncSeparate, (void **) &orig_glBlendFuncSeparate, spare);
+    hookAll("glBlendFuncSeparatei", (void *) my_glBlendFuncSeparatei, (void **) &orig_glBlendFuncSeparatei, spare);
+    hookAll("glBlendEquation", (void *) my_glBlendEquation, (void **) &orig_glBlendEquation, spare);
+    hookAll("glBlendEquationSeparate", (void *) my_glBlendEquationSeparate, (void **) &orig_glBlendEquationSeparate, spare);
+    hookAll("glBlendEquationi", (void *) my_glBlendEquationi, (void **) &orig_glBlendEquationi, spare);
+    hookAll("glBlendEquationSeparatei", (void *) my_glBlendEquationSeparatei, (void **) &orig_glBlendEquationSeparatei, spare);
 }
 
 }

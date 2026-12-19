@@ -144,7 +144,7 @@ uint64_t hashBytes(const uint8_t *p, size_t n, uint64_t seed) {
 struct Unpack {
     GLint pbo = 0, alignment = 4, rowLength = 0, skipRows = 0, skipPixels = 0;
     void read() {
-        glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &pbo);
+        pbo = unpackBufferBinding();
         glGetIntegerv(GL_UNPACK_ALIGNMENT, &alignment);
         glGetIntegerv(GL_UNPACK_ROW_LENGTH, &rowLength);
         glGetIntegerv(GL_UNPACK_SKIP_ROWS, &skipRows);
@@ -712,6 +712,7 @@ bool uploadKtx(GLenum target, const Ktx &k, bool srgb, bool immutable) {
 // (storage + data now set by us).
 bool handleLevel0(GLuint tex, GLenum target, int w, int h, GLenum internal, GLenum format, GLenum type,
                   const void *data, size_t size, int alignment, bool immutable, bool wantMips) {
+    FreezeTimer timer(kFreezeTextures);
     noteFormat(format == 0 ? internal : (internal ? internal : format));
     uint64_t hash = hashBytes(static_cast<const uint8_t *>(data), size, ((uint64_t) w << 32) ^ h);
     std::string key = makeKey(hash, w, h, internal, format, type);

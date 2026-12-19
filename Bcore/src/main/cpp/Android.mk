@@ -68,6 +68,7 @@ LOCAL_SRC_FILES := ShaderFx/ShaderFx.cpp \
     ShaderFx/RenderTargetFx.cpp \
     ShaderFx/UnityFx.cpp \
     ShaderFx/DetectorFx.cpp \
+    ShaderFx/FreezeLog.cpp \
     ShaderFx/TextureReplace.cpp \
     ShaderFx/WorldFx.cpp
 LOCAL_C_INCLUDES += $(LOCAL_PATH)

@@ -15,6 +15,7 @@ public final class ShaderFxNative {
     public static native String presets();
 
     public static native String stats();
+    public static native void previewParticles();
 
     public static native void reload();
 

@@ -454,7 +454,16 @@ struct SmaaState {
     bool failed = false;
 };
 
+// A texture's format only changes with new storage, so it is asked once (BlueStacks logs an error each time).
+struct FormatMemory {
+    GLint texture = 0, level = 0;
+    GLenum format = 0;
+    unsigned generation = 0;
+};
+
 struct FxState {
+    FormatMemory formats[4];
+    int nextFormat = 0;
     SmaaState smaa;
     bool enhanced = false;
     EGLContext context = EGL_NO_CONTEXT;
@@ -666,7 +675,7 @@ struct SavedState {
         }
         glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &arrayBuffer);
         glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
-        glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpackBuffer);
+        unpackBuffer = unpackBufferBinding();
         glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFbo);
         glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &readFbo);
         glGetIntegerv(GL_VIEWPORT, viewport);
@@ -870,8 +879,8 @@ void loadPreset(const std::string &name) {
         size_t len=strlen(body);
         if (clean.size()<len || clean.compare(clean.size()-len,len,body)!=0 ||
             clean.find('#')!=std::string::npos) continue;
-        // Reduce sharpening across high-contrast material boundaries before
-        // the fog floor is applied. Retain fine detail and the near field.
+        // Full sharpening at every distance. Only where a distant object ends against the sky or
+        // something far behind it is it reduced, or the sharpening draws a dark outline there.
         auto sharpen=fragSource.rfind("        c = clamp((c +");
         if (sharpen!=std::string::npos) fragSource.insert(sharpen,R"(
         if (uZoneCurve.x>0.5 && uDepthValid>0.5) {
@@ -882,7 +891,21 @@ void loadPreset(const std::string &name) {
             float distant=(1.0-smoothstep(0.04,0.10,invD))*float(z<0.999999);
             if (uZoneCurve.x==1.0 || uZoneCurve.x==4.0)
                 distant*=smoothstep(0.0,0.12,1.0-uZoneCurve.y*invD);
-            wgt*=1.0-distant*smoothstep(0.055,0.22,edge);
+            distant*=smoothstep(0.055,0.22,edge);
+            if (distant>0.0) {
+                // Inverse distance runs straight across a flat surface, however steep the view of it,
+                // and bends only where one object ends and another begins.
+                highp float bend=0.0;
+                for (int i=1;i<=2;++i) {
+                    highp vec2 o=uTexel*float(i);
+                    highp vec4 q=vec4(rawDepth(vUv+vec2(o.x,0.0)),rawDepth(vUv-vec2(o.x,0.0)),
+                                      rawDepth(vUv+vec2(0.0,o.y)),rawDepth(vUv-vec2(0.0,o.y)));
+                    q=(1.0-q)/uNear+q/uFar;
+                    bend=max(bend,abs(q.x+q.y-2.0*invD)/max(invD,max(q.x,q.y)));
+                    bend=max(bend,abs(q.z+q.w-2.0*invD)/max(invD,max(q.z,q.w)));
+                }
+                wgt*=1.0-distant*smoothstep(0.08,0.25,bend);
+            }
         }
 )");
         auto finish=fragSource.rfind("    c *= BRIGHTNESS;");
@@ -991,6 +1014,7 @@ void *fileWatcher(void *) {
         gWatchConfig = mtimeOf(path("config.txt"));
         gWatchPreset = preset.empty() ? -2 : mtimeOf(path(preset + ".frag"));
         gWatchLut = lut.empty() ? -1 : mtimeOf(path(lut));
+        freezeFlush();
         sleep(1);
     }
     return nullptr;
@@ -1201,10 +1225,21 @@ AttachmentInfo readAttachment(GLenum attachment) {
         GLint level = 0, format = 0;
         glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, attachment,
                                               GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL, &level);
+        const unsigned generation = textureStorageGeneration();
+        for (const auto &m : gFx.formats)
+            if (generation && m.generation == generation && m.texture == name && m.level == level) {
+                info.internal = m.format;
+                while (glGetError() != GL_NO_ERROR) {}
+                return info;
+            }
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, name);
         glGetTexLevelParameteriv(GL_TEXTURE_2D, level, GL_TEXTURE_INTERNAL_FORMAT, &format);
-        if (glGetError() == GL_NO_ERROR) info.internal = format;
+        if (glGetError() == GL_NO_ERROR) {
+            info.internal = format;
+            gFx.formats[gFx.nextFormat] = {name, level, (GLenum) format, generation};
+            gFx.nextFormat = (gFx.nextFormat + 1) % 4;
+        }
     }
     while (glGetError() != GL_NO_ERROR) {}
     return info;
@@ -2017,6 +2052,7 @@ void processFrame(bool beforeUi, GLint fbo, GLint rx, GLint ry, GLint width, GLi
     saved.restore();
     setRenderHooksBusy(false);
 
+    freezeAdd(kFreezeEffects, nowSec() - start);
     gFx.statsFxTime += nowSec() - start;
     if (beforeUi) gFx.statsUiSplits++;
     if (depthValid) gFx.statsDepthFrames++;
@@ -2121,8 +2157,10 @@ void endFrame() {
 
 void onSwap() {
     if (!isUnityThread()) return;
+    freezeSwapBegin();
     if (textureReplaceActive()) {
         setRenderHooksBusy(true);
+        FreezeTimer timer(kFreezeMips);
         texReplaceFlushMips();  // mipmaps for textures the game rendered into this frame
         setRenderHooksBusy(false);
     }
@@ -2143,7 +2181,9 @@ EGLBoolean my_eglSwapBuffers(EGLDisplay display, EGLSurface surface) {
     if (gInSwap) return orig_eglSwapBuffers(display, surface);
     gInSwap = true;
     onSwap();
+    double start = nowSec();
     EGLBoolean result = orig_eglSwapBuffers(display, surface);
+    freezeSwapDone(nowSec() - start);
     gInSwap = false;
     return result;
 }
@@ -2152,7 +2192,9 @@ EGLBoolean my_eglSwapBuffersWithDamageKHR(EGLDisplay display, EGLSurface surface
     if (gInSwap) return orig_eglSwapBuffersWithDamageKHR(display, surface, rects, nRects);
     gInSwap = true;
     onSwap();
+    double start = nowSec();
     EGLBoolean result = orig_eglSwapBuffersWithDamageKHR(display, surface, nullptr, 0);
+    freezeSwapDone(nowSec() - start);
     gInSwap = false;
     return result;
 }
@@ -2242,6 +2284,7 @@ bool runEarlyHaze(int fbo, int x, int y, int width, int height) {
         }
     }
     saved.restore();
+    freezeAdd(kFreezeEffects, nowSec() - start);
     gFx.statsFxTime += nowSec() - start;
     return ok;
 }
@@ -2331,11 +2374,20 @@ Java_top_niunaijun_blackbox_closecode_ShaderFxNative_isEnabled(JNIEnv *, jclass)
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_top_niunaijun_blackbox_closecode_ShaderFxNative_stats(JNIEnv *env, jclass) {
-    char buf[96];
-    snprintf(buf, sizeof(buf), "%.1f;%.2f;%.2f;%d;%.1f", fx::config().lastFps.load(), fx::config().lastGpuMs.load(),
+    char buf[200];
+    snprintf(buf, sizeof(buf), "%.1f;%.2f;%.2f;%d;%.1f;%d;%d;%d;%d;%d;%d;%d;%d", fx::config().lastFps.load(), fx::config().lastGpuMs.load(),
              fx::config().lastCpuMs.load(),
-             fx::config().thermalGuard ? fx::config().thermalLevel.load() : 0, fx::config().batteryTemp.load());
+             fx::config().thermalGuard ? fx::config().thermalLevel.load() : 0, fx::config().batteryTemp.load(),
+             fx::config().particleSources.load(), fx::config().particleMatches.load(),
+             fx::config().particleRejects.load(), fx::config().particleDraws.load(),
+             fx::config().particleApplied.load(), fx::config().linkedPrograms.load(),
+             fx::config().linkedLayouts.load(), fx::config().linkedParticles.load());
     return env->NewStringUTF(buf);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_top_niunaijun_blackbox_closecode_ShaderFxNative_previewParticles(JNIEnv *, jclass) {
+    fx::config().particlePreviewUntilMs = int64_t(fx::nowSec()*1000)+5000;
 }
 
 extern "C" JNIEXPORT jstring JNICALL

@@ -265,6 +265,9 @@ void loadConfig() {
         else if (key == "bloom_radius") c.bloomRadius = f;
         else if (key == "lut_strength") c.lutStrength = f;
         else if (key == "hud_exclude") c.hudExclude = parseBool(v);
+        else if (key == "particle_fx") c.particles = parseBool(v);
+        else if (key == "particle_flow") c.particleFlow = parseBool(v);
+        else if (key == "particle_strength") c.particleStrength = std::isfinite(f) ? fminf(100.f,fmaxf(0.f,f))*0.01f : 0.8f;
         else if (key == "zone_fog_fix") c.zoneFogFix = parseBool(v);
         else if (key == "depth_effects") c.depthEffects = parseBool(v);
         else if (key == "camera_near") c.cameraNear = f;

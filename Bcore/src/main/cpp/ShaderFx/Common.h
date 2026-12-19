@@ -57,6 +57,12 @@ inline ZoneFog zoneFog;
 inline std::atomic<bool> zoneFogActive{false};
 
 struct Config {
+    std::atomic<int> linkedPrograms{0}, linkedLayouts{0}, linkedParticles{0};
+    std::atomic<int> particleSources{0}, particleMatches{0}, particleRejects{0};
+    std::atomic<int> particleDraws{0}, particleApplied{0};
+    std::atomic<int64_t> particlePreviewUntilMs{0};
+    std::atomic<bool> particles{false}, particleFlow{true};
+    std::atomic<float> particleStrength{0.8f};
     std::atomic<bool> zoneFogFix{true};
     std::atomic<bool> enabled{true};
     std::atomic<bool> mipmaps{true};
@@ -227,6 +233,27 @@ int drawsSinceDepthClear(int fbo);
 void captureDepthBeforeClear(int fbo, int sceneDraws);
 
 bool renderHooksBusy();
+// The buffer bound to GL_PIXEL_UNPACK_BUFFER. Tracked, because BlueStacks logs an error for every query.
+int unpackBufferBinding();
+// Goes up whenever a 2D texture gets new storage. Always 0 when that can't be seen (hooks off).
+unsigned textureStorageGeneration();
+
+// Freeze recorder (FreezeLog.cpp)
+enum FreezeKind { kFreezeEffects, kFreezeTextures, kFreezeMips, kFreezeLimits, kFreezeAddons, kFreezeKinds };
+void freezeAdd(int kind, double seconds);
+void freezeNewTexture();
+void freezeSwapBegin();               // drawing thread, just before the frame is shown
+void freezeSwapDone(double seconds);  // ... and how long showing it took
+void freezeGameTick(long long heapUsed, int scriptCleanups);  // game thread, once per frame
+void freezeAssetCleanup(uintptr_t caller);  // the game asked Unity to unload unused assets
+std::string gameMethodAt(uintptr_t address);  // "Class.Method" for an address in the game's code (WorldFx.cpp)
+void freezeFlush();
+struct FreezeTimer {
+    int kind;
+    double start = nowSec();
+    explicit FreezeTimer(int k) : kind(k) {}
+    ~FreezeTimer() { freezeAdd(kind, nowSec() - start); }
+};
 void setRenderHooksBusy(bool busy);
 
 }

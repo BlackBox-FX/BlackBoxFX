@@ -310,6 +310,9 @@ packages=auto
 
 # ---- post-processing ----
 enabled=1
+particle_fx=0
+particle_strength=80
+particle_flow=1
 # Any <name>.frag file in this folder can be used as a preset.
 preset=clarity
 bloom=0

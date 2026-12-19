@@ -65,6 +65,7 @@ struct Api {
     void *(*object_get_class)(void *) = nullptr;
     void *(*object_new)(void *) = nullptr;
     void *(*gchandle_new)(void *, bool) = nullptr;
+    int64_t (*gc_get_used_size)() = nullptr;
     int32_t (*class_value_size)(void *, uint32_t *) = nullptr;
 };
 Api gA;
@@ -113,6 +114,7 @@ bool loadApi(void *h) {
     load(h, "il2cpp_object_get_class", gA.object_get_class);
     load(h, "il2cpp_object_new", gA.object_new);
     load(h, "il2cpp_gchandle_new", gA.gchandle_new);
+    load(h, "il2cpp_gc_get_used_size", gA.gc_get_used_size);
     load(h, "il2cpp_class_value_size", gA.class_value_size);
     return ok;
 }
@@ -2737,6 +2739,27 @@ void my_CtrlUpdate(void *self, const void *method) {
     worldTick();
 }
 
+// Freeze recorder: how often the script memory was cleaned up, and who asks for the asset cleanup.
+int (*gCollectionCount)(int, const void *) = nullptr;
+void *(*orig_UnloadUnused)(const void *) = nullptr;
+
+void *my_UnloadUnused(const void *method) {
+    freezeAssetCleanup((uintptr_t) __builtin_return_address(0));
+    return orig_UnloadUnused(method);
+}
+
+void hookFreezeSources() {
+    auto codeOf = [](void *k, const char *name, int params) {
+        const void *m = k ? findMethod(k, name, params) : nullptr;
+        return m ? *reinterpret_cast<void *const *>(m) : nullptr;
+    };
+    gCollectionCount = reinterpret_cast<int (*)(int, const void *)>(
+            codeOf(findClassIn("mscorlib.dll", "System", "GC"), "CollectionCount", 1));
+    void *unload = codeOf(findClassIn("UnityEngine.CoreModule.dll", "UnityEngine", "Resources"), "UnloadUnusedAssets", 0);
+    bool ok = unload && hookFunction(unload, (void *) my_UnloadUnused, (void **) &orig_UnloadUnused, "Resources.UnloadUnusedAssets");
+    LOGI("freeze recorder: script cleanup counter %s, asset cleanup %s", gCollectionCount ? "ok" : "missing", ok ? "ok" : "missing");
+}
+
 void *worldThread(void *) {
     void *h = nullptr;
     for (int i = 0; i < 240 && !h; i++) {
@@ -2780,6 +2803,7 @@ void *worldThread(void *) {
     hookDamage();
     hookAggro();
     if (config().worldTweaks) hookSceneryRange();
+    hookFreezeSources();
     gReadyForTicks = true;
     void *ctrl = findClass("CController");
     const void *upd = ctrl ? findMethod(ctrl, "Update", 0) : nullptr;
@@ -2796,19 +2820,48 @@ void *worldThread(void *) {
 
 }  // namespace
 
+std::string gameMethodAt(uintptr_t address) {
+    size_t count = 0;
+    const void **as = gA.domain_get_assemblies(gA.domain_get(), &count);
+    uintptr_t best = 0;
+    std::string name = "unknown";
+    for (size_t a = 0; a < count; a++) {
+        const void *img = gA.assembly_get_image(as[a]);
+        for (size_t i = 0, n = gA.image_get_class_count(img); i < n; i++) {
+            void *k = gA.image_get_class(img, i), *it = nullptr;
+            if (!k) continue;
+            while (const void *m = gA.class_get_methods(k, &it)) {
+                uintptr_t code = *reinterpret_cast<const uintptr_t *>(m);
+                if (code <= address && code > best) {
+                    best = code;
+                    name = className(k) + "." + gA.method_get_name(m);
+                }
+            }
+        }
+    }
+    char off[24];
+    snprintf(off, sizeof(off), " +0x%zx", (size_t) (address - best));
+    return name + off;
+}
+
 void worldTick() {
     if (!gReadyForTicks.load()) return;
+    freezeGameTick(gA.gc_get_used_size ? gA.gc_get_used_size() : 0, gCollectionCount ? gCollectionCount(0, nullptr) : 0);
     static int frame = 0;
     // Sample independently of frame rate. A slow frame rate must not expire active fog.
     static double nextFog=0;
     double now=nowSec();
     if (now>=nextFog) { refreshZoneFog(); nextFog=now+0.10; }
     ++frame;
-    if (frame % 120 == 0) applyOnMainThread();  // about every 2 s
-    if (frame % 30 == 0) attachRenderEvent();
+    {
+        FreezeTimer timer(kFreezeLimits);
+        if (frame % 120 == 0) applyOnMainThread();  // about every 2 s
+        if (frame % 30 == 0) attachRenderEvent();
+    }
     holdScenery();                               // every frame: the game recomputes it
     if (config().worldTweaks) holdZoom();
     projectionRead=false;
+    FreezeTimer timer(kFreezeAddons);
     addonsOnMainThread();
     if (!projectionRead && zoneFogActive) readCameraWithoutLabels();
 }
