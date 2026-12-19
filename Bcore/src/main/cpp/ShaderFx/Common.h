@@ -216,6 +216,7 @@ bool unityScriptsRunning();
 void startDetectorHooks();
 void startWorldTweaks();
 void worldTick();  // called once per game frame from CController.Update (WorldFx hooks it)
+int addonsVersion();  // another number whenever addonsSnapshot has something new
 std::string addonsSnapshot();  // nameplates + damage meter, for the Java overlay (see WorldFx.cpp)
 void addonsMeterReset();
 void addonsSelectMember(int serverId);  // party frame tapped: select that member (game thread, checked)

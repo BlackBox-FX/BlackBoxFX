@@ -218,6 +218,9 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
         super.onDetachedFromWindow();
     }
 
+    private int lastVersion = -1;
+    private long nextDraw;
+
     @Override
     public void doFrame(long frameTimeNanos) {
         if (!running) return;
@@ -243,6 +246,12 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
         }
         String frame;
         try {
+            // Draw when the game made a new frame, not at every refresh of a faster screen. Now and then anyway:
+            // things that blink or count down, and a game that stopped.
+            int version = ShaderFxNative.addonVersion();
+            if (version == lastVersion && now < nextDraw) return;
+            lastVersion = version;
+            nextDraw = now + (timerOn ? 50 : 200);
             frame = ShaderFxNative.addonFrame();
         } catch (Throwable t) {
             return;

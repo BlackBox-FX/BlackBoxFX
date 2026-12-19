@@ -1255,10 +1255,11 @@ final class ShaderFxMenu {
         private final TextView gpuNote;
         private final Map<String, Cost> shown = new java.util.HashMap<>();
         private long last = System.nanoTime();
-        // how long the GPU takes over the addons' own layer: Android 12 and up tell
+        // How long the GPU takes over the addons' own layer: Android 12 and up tell, but with the time spent waiting
+        // behind the game in it, often most of it. The quickest frame of the last 15 s hardly waited: that's the cost.
         private Window.OnFrameMetricsAvailableListener metrics;
-        private long overlayNs;
-        private int overlayFrames, metricsSeen;
+        private final long[] overlayBest = new long[15];  // the quickest of each second, 0: none
+        private int overlayFrames, overlaySecond;
 
         PerformancePage(LinearLayout root) {
             card(root, "Processor (CPU)").addView(cpu);
@@ -1273,9 +1274,9 @@ final class ShaderFxMenu {
             if (android.os.Build.VERSION.SDK_INT >= 31) {
                 metrics = (w, m, dropped) -> {
                     long ns = m.getMetric(android.view.FrameMetrics.GPU_DURATION);
-                    if (metricsSeen++ == 0) android.util.Log.i("ShaderFx", "performance page: addons' GPU time from Android: " + ns);
                     if (ns <= 0 || ns > 1000000000L) return;
-                    overlayNs += ns;
+                    long best = overlayBest[overlaySecond];
+                    if (best == 0 || ns < best) overlayBest[overlaySecond] = ns;
                     overlayFrames++;
                 };
                 activity.getWindow().addOnFrameMetricsAvailableListener(metrics, handler);
@@ -1289,15 +1290,26 @@ final class ShaderFxMenu {
             metrics = null;
         }
 
+        // the addons' GPU time in milliseconds a second; -1: can't be told
+        private double overlayCost(double seconds) {
+            int frames = overlayFrames;
+            overlayFrames = 0;
+            long best = 0;
+            for (long ns : overlayBest) if (ns > 0 && (best == 0 || ns < best)) best = ns;
+            overlaySecond = (overlaySecond + 1) % overlayBest.length;
+            overlayBest[overlaySecond] = 0;
+            if (best == 0 || frames == 0 || seconds <= 0) return -1;
+            double ms = best / 1e6 * frames / seconds;
+            return ms < 1000 ? ms : -1;  // more than all of it: they waited every time
+        }
+
         void update() {
             String[] lines = ShaderFxNative.performance().split("\n");
             double[] drawn = ShaderFxAddons.takePerf();
             long now = System.nanoTime();
             double seconds = (now - last) / 1e9;
             last = now;
-            double overlay = overlayFrames > 0 && seconds > 0 ? overlayNs / 1e6 / seconds : -1;
-            overlayNs = 0;
-            overlayFrames = 0;
+            double overlay = overlayCost(seconds);
             String[] head = lines[0].split("\\|");
             if (head.length < 4 || seconds < 0.4) return;  // the first second is still being measured
             double fps = Math.max(1, Double.parseDouble(head[0]));

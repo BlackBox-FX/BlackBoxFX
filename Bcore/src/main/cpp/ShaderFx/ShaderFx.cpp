@@ -2456,6 +2456,11 @@ Java_top_niunaijun_blackbox_closecode_ShaderFxNative_resetPreset(JNIEnv *env, jc
     return found;
 }
 
+extern "C" JNIEXPORT jint JNICALL
+Java_top_niunaijun_blackbox_closecode_ShaderFxNative_addonVersion(JNIEnv *, jclass) {
+    return fx::addonsVersion();
+}
+
 extern "C" JNIEXPORT jstring JNICALL
 Java_top_niunaijun_blackbox_closecode_ShaderFxNative_addonFrame(JNIEnv *env, jclass) {
     return env->NewStringUTF(fx::addonsSnapshot().c_str());

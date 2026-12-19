@@ -26,6 +26,9 @@ public final class ShaderFxNative {
     /** Addons overlay data: nameplates + damage meter lines (see WorldFx.cpp addonsSnapshot). */
     public static native String addonFrame();
 
+    /** Another number whenever addonFrame has something new: about once per frame of the game. */
+    public static native int addonVersion();
+
     /** What each addon and graphics setting cost since the last call (Perf.cpp). Only measured while this is being called. */
     public static native String performance();
 

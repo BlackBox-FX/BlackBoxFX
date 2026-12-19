@@ -1532,6 +1532,7 @@ std::condition_variable gJobReady;
 Input gPlatesNext, gPartyNext;          // the newest input waiting; an older one not yet started is replaced
 bool gPlatesWaiting = false, gPartyWaiting = false, gMeterWaiting = false, gWorkerIdle = false;
 std::vector<std::function<void()>> gTasks;  // one-off work, in order
+std::atomic<int> gVersion{0};           // goes up when the plates, frames or meter are worked out again
 std::atomic<int64_t> gWorkNs{0};        // time spent in runJobs since the last report
 
 void postTask(std::function<void()> f) {
@@ -2696,6 +2697,7 @@ void runJobs() {
     if (doPlates) writePlates(plates);  // first: these follow the camera
     if (doParty) writeParty(party);
     if (doMeter) buildMeter();
+    if (doPlates || doParty || doMeter) ++gVersion;
     for (auto &t : tasks) t();
     gWorkNs += (int64_t) ((nowSec() - start) * 1e9);
 }
@@ -3070,6 +3072,8 @@ void worldTick() {
         frames = 0;
     }
 }
+
+int addonsVersion() { return gVersion; }
 
 std::string addonsSnapshot() {
     std::lock_guard<std::mutex> l(gSnapLock);
