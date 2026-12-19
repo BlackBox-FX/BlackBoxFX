@@ -1252,7 +1252,7 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
         return (Math.max(0, Math.min(255, alpha)) << 24) | (color & 0xFFFFFF);
     }
 
-    private static int shade(int color, float k) {
+    static int shade(int color, float k) {
         int r = Math.min(255, Math.round(((color >> 16) & 0xFF) * k));
         int g = Math.min(255, Math.round(((color >> 8) & 0xFF) * k));
         int b = Math.min(255, Math.round((color & 0xFF) * k));

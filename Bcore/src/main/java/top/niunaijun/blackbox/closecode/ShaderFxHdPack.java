@@ -45,16 +45,18 @@ final class ShaderFxHdPack {
 
     // ---- what the running game actually applied (taken when the game process starts) ----------
     private static boolean sAppliedOn;
-    private static int sAppliedCount = -1;
+    private static volatile int sAppliedCount = -1;
     private static volatile boolean sFilesChanged;  // a pack was installed during this session
 
     /** Called once at game start: HD on/off and installed textures as the game loads them. */
     static void snapshotApplied() {
         sAppliedOn = !"0".equals(ShaderFxFiles.readConfig().get("texture_replace"));
-        sAppliedCount = installedCount();
+        // the pack is thousands of files and takes over a second to list: don't hold up the game's start
+        new Thread(() -> sAppliedCount = installedCount(), "ShaderFxHdCount").start();
     }
 
-    /** True when the HD switch or the installed textures differ from what this game session uses. */
+    /** True when the HD switch or the installed textures differ from what this game session uses.
+     *  May list the texture folder: never call it on the UI thread. */
     static boolean restartPending() {
         if (sAppliedCount < 0) return false;
         boolean on = !"0".equals(ShaderFxFiles.readConfig().get("texture_replace"));
@@ -67,6 +69,7 @@ final class ShaderFxHdPack {
      * it again. The "_B_|_target_" extra makes BlackBox pass the intent through untouched.
      */
     static boolean requestRestart(android.app.Activity activity) {
+        ShaderFxFiles.flush();  // a setting changed a moment ago
         try {
             android.content.Intent i = new android.content.Intent();
             i.setComponent(new android.content.ComponentName(top.niunaijun.blackbox.BlackBoxCore.getHostPkg(),
@@ -165,12 +168,23 @@ final class ShaderFxHdPack {
         return findParts("PC".equals(pack) ? "Phone" : "PC").parts.size() > 0;
     }
 
-    static int installedCount() {
+    private static int sCount = -1;
+    private static long sCountStamp;
+
+    /** Installed HD textures. Lists the folder only when something was added or removed since. */
+    static synchronized int installedCount() {
+        long stamp = REPLACE.lastModified();
+        if (sCount >= 0 && stamp == sCountStamp) return sCount;
         String[] names = REPLACE.list();
-        if (names == null) return 0;
         int n = 0;
-        for (String s : names) if (s.endsWith(".ktx")) n++;
+        if (names != null) for (String s : names) if (s.endsWith(".ktx")) n++;
+        sCount = n;
+        sCountStamp = stamp;
         return n;
+    }
+
+    private static synchronized void recount() {
+        sCount = -1;
     }
 
     static String gb(long bytes) {
@@ -219,6 +233,7 @@ final class ShaderFxHdPack {
                     done += Math.max(partDone, part.length());
                 }
                 sFilesChanged = true;
+                recount();
                 progress.on("Installed " + files + " HD textures. Restart the game to see them.", true, true);
             } catch (IOException | RuntimeException e) {
                 progress.on("Install failed: " + e.getMessage() + " (is there enough free space?)", true, false);
@@ -248,6 +263,7 @@ final class ShaderFxHdPack {
                 if (f.delete()) freed += len;
             }
         }
+        recount();
         return freed;
     }
 

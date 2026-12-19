@@ -13,6 +13,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -59,30 +62,94 @@ final class ShaderFxFiles {
     }
 
 
+    // Settings are saved on their own thread, so the menu never waits for the disk. Until a change is
+    // in the file, readConfig() answers with it from here.
+    private static final ExecutorService WORKER = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "ShaderFxSettings");
+        t.setDaemon(true);
+        return t;
+    });
+    private static final Map<String, String> UNSAVED = new LinkedHashMap<>();
+
+    /** Runs after every change made so far has been saved. */
+    static void later(Runnable r) {
+        WORKER.execute(() -> {
+            try {
+                r.run();
+            } catch (Throwable t) {
+                android.util.Log.w("ShaderFx", "settings task failed: " + t);
+            }
+        });
+    }
+
+    /** Waits (a moment at most) until all changes are saved: before the game is restarted. */
+    static void flush() {
+        try {
+            WORKER.submit(() -> { }).get(2, TimeUnit.SECONDS);
+        } catch (Exception ignored) {
+        }
+    }
+
     static Map<String, String> readConfig() {
+        Map<String, String> unsaved;
+        synchronized (UNSAVED) {  // before the file: what is saved meanwhile is then in one or the other
+            unsaved = new LinkedHashMap<>(UNSAVED);
+        }
         Map<String, String> values = new LinkedHashMap<>();
         String text = read(CONFIG);
-        if (text == null) return values;
-        for (String line : text.split("\n")) {
-            line = line.trim();
-            if (line.isEmpty() || line.startsWith("#")) continue;
-            int eq = line.indexOf('=');
-            if (eq > 0) values.put(line.substring(0, eq).trim(), line.substring(eq + 1).trim());
+        if (text != null) {
+            for (String line : text.split("\n")) {
+                line = line.trim();
+                if (line.isEmpty() || line.startsWith("#")) continue;
+                int eq = line.indexOf('=');
+                if (eq > 0) values.put(line.substring(0, eq).trim(), line.substring(eq + 1).trim());
+            }
         }
+        values.putAll(unsaved);
         return values;
     }
 
     static void setConfig(String key, String value) {
-        String text = read(CONFIG);
-        if (text == null) text = "";
-        Pattern p = Pattern.compile("(?m)^\\s*" + Pattern.quote(key) + "\\s*=.*$");
-        Matcher m = p.matcher(text);
-        if (m.find()) {
-            text = m.replaceFirst(Matcher.quoteReplacement(key + "=" + value));
-        } else {
-            text = text + (text.endsWith("\n") || text.isEmpty() ? "" : "\n") + key + "=" + value + "\n";
+        synchronized (UNSAVED) {
+            UNSAVED.put(key, value);
         }
-        write(CONFIG, text);
+        later(ShaderFxFiles::saveConfig);
+    }
+
+    private static void saveConfig() {
+        Map<String, String> changes;
+        synchronized (UNSAVED) {
+            changes = new LinkedHashMap<>(UNSAVED);
+        }
+        if (changes.isEmpty()) return;  // an earlier save took these along
+        String text = read(CONFIG);
+        if (text == null) {
+            if (CONFIG.exists()) return;  // unreadable right now: keep the file, try with the next change
+            text = "";
+        }
+        for (Map.Entry<String, String> e : changes.entrySet()) text = withValue(text, e.getKey(), e.getValue());
+        if (!replace(CONFIG, text)) return;
+        synchronized (UNSAVED) {
+            for (Map.Entry<String, String> e : changes.entrySet()) {
+                if (e.getValue().equals(UNSAVED.get(e.getKey()))) UNSAVED.remove(e.getKey());
+            }
+        }
+    }
+
+    static String withValue(String text, String key, String value) {
+        Pattern p = Pattern.compile("(?m)^[ \\t]*" + Pattern.quote(key) + "[ \\t]*=.*$");
+        Matcher m = p.matcher(text);
+        if (m.find()) return m.replaceFirst(Matcher.quoteReplacement(key + "=" + value));
+        return text + (text.endsWith("\n") || text.isEmpty() ? "" : "\n") + key + "=" + value + "\n";
+    }
+
+    // The game and the overlays read these files while they are being saved: swap in a finished one,
+    // so nobody sees half a file.
+    private static boolean replace(File file, String text) {
+        File tmp = new File(file.getPath() + ".tmp");
+        if (write(tmp, text) && tmp.renameTo(file)) return true;
+        tmp.delete();
+        return write(file, text);
     }
 
 
@@ -119,7 +186,7 @@ final class ShaderFxFiles {
             m.appendReplacement(out, Matcher.quoteReplacement(replacement));
         }
         m.appendTail(out);
-        write(file, out.toString());
+        replace(file, out.toString());
     }
 
     static String formatFloat(float v) {

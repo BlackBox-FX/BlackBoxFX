@@ -280,6 +280,7 @@ void loadConfig() {
         else if (key == "trilinear") c.trilinear = parseBool(v);
         else if (key == "unity_tweaks") c.unityTweaks = true;  // always on (the setting was removed)
         else if (key == "target_fps") c.targetFps = i;
+        else if (key == "addon_thread") c.addonThread = i != 0;
         else if (key == "shadow_distance") c.shadowDistance = f;
         else if (key == "shadow_resolution") c.shadowResolution = i;
         else if (key == "shadow_cascades") c.shadowCascades = i;
