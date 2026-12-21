@@ -281,6 +281,7 @@ void loadConfig() {
         else if (key == "unity_tweaks") c.unityTweaks = true;  // always on (the setting was removed)
         else if (key == "target_fps") c.targetFps = i;
         else if (key == "addon_thread") c.addonThread = i != 0;
+        else if (key == "skip_repeats") c.skipRepeats = i != 0;
         else if (key == "shadow_distance") c.shadowDistance = f;
         else if (key == "shadow_resolution") c.shadowResolution = i;
         else if (key == "shadow_cascades") c.shadowCascades = i;
@@ -312,6 +313,7 @@ void loadConfig() {
         else if (key == "addon_aggro_plates") plates = parseBool(v);
         else if (key == "addon_aggro_party") party = parseBool(v);
         else if (key == "addon_timer") c.addonTimer = parseBool(v);
+        else if (key == "addon_timer_boss") c.addonTimerBoss = parseBool(v);
         else if (key == "addon_meter_mode") c.addonMeterHeal = (v == "healing");
         else if (key == "world_zoom_out") c.worldZoomOut = std::max(1.0f, std::min(2.0f, f));
         else if (key == "addon_raid_range") c.addonRaidRange = std::max(20.0f, std::min(150.0f, f));

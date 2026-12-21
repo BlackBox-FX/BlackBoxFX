@@ -143,8 +143,10 @@ struct Config {
     std::atomic<bool> addonRaid{false};        // raid mode: every player around you, as a grid
     std::atomic<float> addonRaidRange{60.0f};  // metres
     std::atomic<bool> addonThread{true};  // the overlays are worked out on our own thread; 0 = on the game's (to compare)
+    std::atomic<bool> skipRepeats{true};   // leave out work the game does again with the same result
     std::atomic<bool> aggroPlates{true}, aggroParty{false}, addonAggro{true};        // threat colours on the party / raid frames
     std::atomic<bool> addonTimer{false};       // the timers panel (drawn in Java; needs to know you're in the world)
+    std::atomic<bool> addonTimerBoss{false};   // start a boss's timer when you see it die (WorldFx watchBossDeaths)
 
     std::atomic<bool> thermalGuard{false};  // heat guard removed (always off)
     std::atomic<float> thermalLimit{43.0f};
@@ -220,6 +222,8 @@ int addonsVersion();  // another number whenever addonsSnapshot has something ne
 std::string addonsSnapshot();  // nameplates + damage meter, for the Java overlay (see WorldFx.cpp)
 void addonsMeterReset();
 void addonsSelectMember(int serverId);  // party frame tapped: select that member (game thread, checked)
+void addonsChatFlags(const std::string &list);  // names to flag in chat rolls: "key\tLABEL" lines
+void addonsRollWatch(const std::string &spec);  // roll check: "B boss ids\nH haste effect ids"
 
 void runEffectBeforeUi(int fbo, int x, int y, int width, int height);
 void captureDepthNow();

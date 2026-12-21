@@ -105,6 +105,8 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
     private static final class Member {
         boolean me, inRange, combat, empty;  // empty: a raid slot kept free so others don't move
         String cls, name;
+        String banned;  // Epona ban list: why, or null
+        List<String> noRoll;  // Epona No Roll check: why, or null (ShaderFxRoll)
         int level, id;
         int aggro, aggroCount;  // 3 a monster is on them, 2 about to lose it, 1 about to pull it; how many
         float hp, energy;
@@ -144,7 +146,12 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
     private boolean aggroOn = true, aggroPlates = true, aggroParty, aggroWarn = true, aggroCount = true, aggroTankMe;
     private static final int AGGRO_RED = 0xFFE53935;
     // timers panel (addon_timer*): off until switched on
-    private boolean timerOn;
+    private boolean timerOn, bossTimersOn;
+    private boolean bansOn;  // Community page: Epona picked and "Banned players" on
+    private boolean chatRollsOn;  // and "Mark their rolls in chat" on
+    private String chatSent;  // the flag list last handed to the chat hook
+    private boolean rollOn;  // Community page: Epona picked and "No Roll check" on
+    private String rollSent;  // the watch list last handed to the game side
     private float timerX = 0.70f, timerY = 0.20f, timerDp;
     private final RectF timerRect = new RectF(), timerPauseRect = new RectF(), timerResetRect = new RectF();
     private final List<RectF> timerRows = new ArrayList<>();
@@ -162,7 +169,7 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
     }
     private final List<TimerStyle> styles = new ArrayList<>();
     private static final int TIMER_PAUSED = 0xFFFFD54A, TIMER_IDLE = 0xFF2A2A2E, TIMER_DONE = 0xFF7A1F1C,
-            TIMER_READY = 0xFFFF6B5E;
+            TIMER_READY = 0xFFFF6B5E, TIMER_WINDOW = 0xFFC98A12;
     private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -233,7 +240,7 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
         }
         if (timerOn) ShaderFxTimers.tick(System.currentTimeMillis());
         boolean had = !plates.isEmpty() || !rows[0].isEmpty() || !rows[1].isEmpty() || !party.isEmpty() || inWorld;
-        if (!platesOn && !meterOn && !partyOn && !timerOn) {
+        if (!platesOn && !meterOn && !partyOn && !timerOn && !rollOn) {
             if (had) {
                 plates.clear();
                 rows[0].clear();
@@ -275,6 +282,32 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
         aggroCount = !"0".equals(cfg.get("addon_aggro_count"));
         aggroTankMe = "1".equals(cfg.get("addon_aggro_tank"));
         timerOn = "1".equals(cfg.get("addon_timer"));
+        bossTimersOn = "1".equals(cfg.get("addon_timer_boss"));  // off unless switched on
+        boolean epona = "epona".equals(cfg.get("community_server"));
+        bansOn = epona && !"0".equals(cfg.get("community_bans"));
+        rollOn = epona && !"0".equals(cfg.get("community_noroll"));
+        chatRollsOn = (bansOn || rollOn) && !"0".equals(cfg.get("community_chat_rolls"));
+        long nowUp = SystemClock.uptimeMillis();
+        String watch = rollOn ? ShaderFxRoll.watchSpec(nowUp) : "";
+        if (!watch.equals(rollSent)) {
+            try {
+                ShaderFxNative.addonRollWatch(watch);
+                rollSent = watch;
+            } catch (Throwable ignored) {
+                // native side not there: try again next time
+            }
+        }
+        // No Roll first, so a banned player's line says [BANNED] (the later entry wins)
+        String flags = !chatRollsOn ? "" : (rollOn ? ShaderFxRoll.chatFlags(nowUp) : "")
+                + (bansOn ? ShaderFxCommunity.chatFlags(nowUp) : "");
+        if (!flags.equals(chatSent)) {
+            try {
+                ShaderFxNative.addonChatFlags(flags);
+                chatSent = flags;
+            } catch (Throwable ignored) {
+                // native side not there: try again next time
+            }
+        }
         if (dragging != 4) {
             timerX = clamp(parse(cfg.get("addon_timer_x"), timerX), 0f, 0.95f);
             timerY = clamp(parse(cfg.get("addon_timer_y"), timerY), 0f, 0.95f);
@@ -374,6 +407,8 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
                         m.combat = "1".equals(f[7]);
                         m.id = Integer.parseInt(f[8]);
                         m.name = f[9];
+                        if (bansOn) m.banned = ShaderFxCommunity.banReason(m.name, SystemClock.uptimeMillis());
+                        if (rollOn) m.noRoll = ShaderFxRoll.reasons(m.name, SystemClock.uptimeMillis());
                         party.add(m);
                         lastMember = m;
                         break;
@@ -381,6 +416,18 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
                         if (f.length < 3 || lastMember == null) break;
                         lastMember.aggro = Integer.parseInt(f[1]);
                         lastMember.aggroCount = Integer.parseInt(f[2]);
+                        break;
+                    case "XT":  // the No Roll check: a scan of the boss and the players near you
+                    case "XA":
+                    case "XB":
+                    case "XG":
+                    case "XI":
+                    case "XE":
+                        if (rollOn) ShaderFxRoll.line(f, SystemClock.uptimeMillis());
+                        break;
+                    case "K":  // a mob died in front of you: its template id (a boss starts its timer)
+                        if (f.length >= 2 && timerOn && bossTimersOn)
+                            ShaderFxBosses.killed(Integer.parseInt(f[1].trim()), System.currentTimeMillis());
                         break;
                     case "N":  // a selection that didn't happen: id|reason
                         if (f.length < 3) break;
@@ -588,6 +635,8 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
                 for (int k = 0; k < Math.min(3, list.size()); k++)
                     drawEffect(c, list.get(k), left + 2 * dp + k * (is + 1 * dp), top + ch - is - 2 * dp, is, dp * 0.8f, 255);
             }
+            if (m.banned != null) drawVerdict(c, "Banned", null, left, top, cw, ch, BANNED_TINT);
+            else if (m.noRoll != null) drawVerdict(c, "No Roll", null, left, top, cw, ch, NO_ROLL_TINT);
         }
     }
 
@@ -658,6 +707,9 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
             for (int k = 0; k < maxGood; k++)
                 drawEffect(c, good.get(k), left + fw - 4 * dp - (k + 1) * is - k * ig, iy, is, dp, alpha);
 
+            if (m.banned != null) drawVerdict(c, "Banned", m.banned, left, top, fw, fh, BANNED_TINT);
+            else if (m.noRoll != null) drawVerdict(c, "No Roll", null, left, top, fw, fh, NO_ROLL_TINT);  // why: Community page
+
             if (noteSeen && noteId == m.id && noteText != null) {  // why tapping didn't select them
                 fill.setShader(null);
                 fill.setColor(0xCC000000);
@@ -668,6 +720,35 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
                 outlined(c, noteText, left + fw / 2, top + fh / 2 + 4 * dp, 0xFFFFB74D, 255);
             }
         }
+    }
+
+    // ---- Community: a word over the whole frame ("Banned"; later "No Roll"), the reason under it
+    private static final int BANNED_TINT = 0xFF7A0F14;  // solid: the name under it must not show through
+    private static final int NO_ROLL_TINT = 0xFF8A3F00;  // dark orange: not the same as Banned
+
+    private void drawVerdict(Canvas c, String word, String why, float left, float top, float fw, float fh, int tint) {
+        fill.setShader(null);
+        fill.setColor(tint);
+        c.drawRect(left, top, left + fw, top + fh, fill);
+        stroke.setColor(0xFFFF4A4A);
+        stroke.setStrokeWidth(Math.max(1f, 1.2f * dp));
+        c.drawRect(left, top, left + fw, top + fh, stroke);
+        text.setTypeface(narrowBold);
+        text.setTextAlign(Paint.Align.CENTER);
+        float cx = left + fw / 2;
+        if (why == null || why.isEmpty()) {
+            text.setTextSize(Math.min(13 * dp, fh * 0.5f));
+            outlined(c, word, cx, top + fh / 2 + text.getTextSize() * 0.36f, 0xFFFFFFFF, 255);
+            return;
+        }
+        text.setTextSize(12.5f * dp);
+        outlined(c, word, cx, top + fh * 0.42f, 0xFFFFFFFF, 255);
+        text.setTypeface(narrow);
+        text.setTextSize(10 * dp);
+        String line = why;
+        while (line.length() > 4 && text.measureText(line) > fw - 8 * dp) line = line.substring(0, line.length() - 2);
+        if (!line.equals(why)) line = line.trim() + "\u2026";
+        outlined(c, line, cx, top + fh * 0.42f + 12 * dp, 0xFFFFD6D6, 255);
     }
 
     // ---- aggro on enemy nameplates, Plater's defaults: once a monster is fighting, its usual
@@ -1053,6 +1134,18 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
                     nameCol = timeCol = TIMER_PAUSED;
                     pauseIcon(c, bl + 12 * dp, ry + rh / 2, 5.5f * dp, TIMER_PAUSED);
                     break;
+                case ShaderFxTimers.WINDOW: {  // a boss's spawn window: it can show up any moment
+                    long win = t.window * 1000L;
+                    float wf = win > 0 ? clamp((float) left / win, 0f, 1f) : 0f;
+                    fill.setColor(shade(TIMER_WINDOW, 0.45f));
+                    c.drawRect(bl, ry, br, ry + rh, fill);
+                    fill.setColor(TIMER_WINDOW);
+                    c.drawRect(bl, ry, bl + (br - bl) * wf, ry + rh, fill);
+                    timeCol = TIMER_PAUSED;
+                    time = "window " + time;
+                    playIcon(c, bl + 12 * dp, ry + rh / 2, 5.5f * dp, TIMER_PAUSED);
+                    break;
+                }
                 case ShaderFxTimers.DONE:
                     fill.setColor(TIMER_DONE);
                     c.drawRect(bl, ry, br, ry + rh, fill);

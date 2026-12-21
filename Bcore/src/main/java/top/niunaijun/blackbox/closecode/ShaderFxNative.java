@@ -36,4 +36,10 @@ public final class ShaderFxNative {
 
     /** A party frame was tapped: select that member (in your zone and within the game's selection range). */
     public static native void addonSelectMember(int serverId);
+
+    /** Names to flag when they roll in chat: one "name\tLABEL" a line; replaces the list (WorldFx.cpp chat). */
+    public static native void addonChatFlags(String list);
+
+    /** Roll check: "B <boss template ids>\nH <haste effect ids>\n"; "" stops it. */
+    public static native void addonRollWatch(String spec);
 }

@@ -2477,6 +2477,20 @@ Java_top_niunaijun_blackbox_closecode_ShaderFxNative_addonMeterReset(JNIEnv *, j
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_top_niunaijun_blackbox_closecode_ShaderFxNative_addonChatFlags(JNIEnv *env, jclass, jstring list) {
+    const char *c = list ? env->GetStringUTFChars(list, nullptr) : nullptr;
+    fx::addonsChatFlags(c ? std::string(c) : std::string());
+    if (c) env->ReleaseStringUTFChars(list, c);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_top_niunaijun_blackbox_closecode_ShaderFxNative_addonRollWatch(JNIEnv *env, jclass, jstring spec) {
+    const char *c = spec ? env->GetStringUTFChars(spec, nullptr) : nullptr;
+    fx::addonsRollWatch(c ? std::string(c) : std::string());
+    if (c) env->ReleaseStringUTFChars(spec, c);
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_top_niunaijun_blackbox_closecode_ShaderFxNative_addonSelectMember(JNIEnv *, jclass, jint serverId) {
     fx::addonsSelectMember(serverId);
 }

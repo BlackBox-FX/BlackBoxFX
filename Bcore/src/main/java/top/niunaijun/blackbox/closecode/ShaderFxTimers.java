@@ -11,12 +11,13 @@ import java.util.Locale;
 
 /**
  * The timers addon's list: each timer's name, length, colour and repeat setting, plus where it is
- * (not started, running, paused, done). Kept in Download/ShaderFx/timers.txt. A running timer is
+ * (not started, running, paused, in its window, done). A boss timer (ShaderFxBosses) runs for the
+ * respawn time, then for its spawn window (WINDOW), then is done. Kept in Download/ShaderFx/timers.txt. A running timer is
  * stored as the wall-clock time it ends, so it keeps counting while the game is closed.
  * Shared by the panel (ShaderFxAddons) and the settings page (ShaderFxMenu).
  */
 final class ShaderFxTimers {
-    static final int IDLE = 0, RUNNING = 1, PAUSED = 2, DONE = 3;
+    static final int IDLE = 0, RUNNING = 1, PAUSED = 2, DONE = 3, WINDOW = 4;
     static final int[] COLORS = {0xFF2E7DD1, 0xFF36C95A, 0xFF8E5BD6, 0xFFE08A2E, 0xFF26A69A, 0xFFD6589B};
 
     static final class Timer {
@@ -25,13 +26,15 @@ final class ShaderFxTimers {
         int color;
         boolean repeat;    // starts again by itself when it runs out
         boolean shown = true;  // on the panel (ticked in the settings)
+        int window;        // seconds of spawn window after it runs out (boss timers), 0 = none
         int state = IDLE;
         long endAt;        // RUNNING: wall-clock ms it runs out
         long left;         // PAUSED: ms left
 
         long msLeft(long now) {
             switch (state) {
-                case RUNNING: return Math.max(0, endAt - now);
+                case RUNNING:
+                case WINDOW: return Math.max(0, endAt - now);
                 case PAUSED: return left;
                 case DONE: return 0;
                 default: return seconds * 1000L;
@@ -70,6 +73,7 @@ final class ShaderFxTimers {
                 t.endAt = Long.parseLong(f[5]);
                 t.left = Long.parseLong(f[6]);
                 t.shown = f.length < 8 || !"0".equals(f[7]);
+                t.window = f.length < 9 ? 0 : Math.max(0, Integer.parseInt(f[8].trim()));
                 LIST.add(t);
             } catch (RuntimeException ignored) {
                 // a damaged line: skip it
@@ -123,7 +127,7 @@ final class ShaderFxTimers {
             b.append(clean(t.name)).append('\t').append(t.seconds).append('\t')
                     .append(String.format(Locale.ROOT, "%08x", t.color)).append('\t').append(t.repeat ? 1 : 0).append('\t')
                     .append(t.state).append('\t').append(t.endAt).append('\t').append(t.left).append('\t')
-                    .append(t.shown ? 1 : 0).append('\n');
+                    .append(t.shown ? 1 : 0).append('\t').append(t.window).append('\n');
         }
         pending = b.toString();
         if (!writing) {
@@ -141,9 +145,17 @@ final class ShaderFxTimers {
         load();
         boolean changed = false;
         for (Timer t : LIST) {
+            if (t.state == WINDOW && now >= t.endAt) {
+                t.state = DONE;
+                changed = true;
+                continue;
+            }
             if (t.state != RUNNING || now < t.endAt) continue;
             changed = true;
-            if (t.repeat) {
+            if (t.window > 0 && !t.repeat) {  // respawn time over: now its window
+                t.endAt += t.window * 1000L;
+                t.state = now < t.endAt ? WINDOW : DONE;
+            } else if (t.repeat) {
                 long len = t.seconds * 1000L;
                 long behind = now - t.endAt;
                 t.endAt += len * (behind / len + 1);
@@ -234,6 +246,28 @@ final class ShaderFxTimers {
         t.seconds = Math.max(1, seconds);
         t.color = color;
         t.repeat = repeat;
+        save();
+    }
+
+    /**
+     * A boss died in front of you: its timer (found by name, made if there isn't one) starts from the
+     * full respawn time, then runs its window.
+     */
+    static synchronized void bossKilled(String name, int seconds, int window, long now) {
+        tick(now);
+        Timer t = null;
+        for (Timer o : LIST) if (o.name != null && o.name.equalsIgnoreCase(name)) { t = o; break; }
+        if (t == null) {
+            t = new Timer();
+            t.name = clean(name);
+            t.color = COLORS[LIST.size() % COLORS.length];
+            LIST.add(t);
+        }
+        t.seconds = Math.max(1, seconds);
+        t.window = Math.max(0, window);
+        t.repeat = false;
+        t.endAt = now + t.seconds * 1000L;
+        t.state = RUNNING;
         save();
     }
 

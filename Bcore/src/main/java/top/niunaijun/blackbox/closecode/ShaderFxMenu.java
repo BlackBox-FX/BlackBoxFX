@@ -70,9 +70,9 @@ final class ShaderFxMenu {
 
     // pages
     private static final int GENERAL = 0, PARTICLES = 1, IMAGE = 2, WORLD = 3, TUNING = 4, TEXTURES = 5,
-            PLATES = 6, METER = 7, PARTY = 8, TIMER = 9, PERFORMANCE = 10, EFFECTS = 11;
+            PLATES = 6, METER = 7, PARTY = 8, TIMER = 9, COMMUNITY = 10, PERFORMANCE = 11, EFFECTS = 12;
     private static final String[] PAGES = {"General", "Particles", "Image", "World", "Fine tuning", "Textures",
-            "Nameplates", "Damage meter", "Party frames", "Timers", "Performance"};
+            "Nameplates", "Damage meter", "Party frames", "Timers", "Community", "Performance"};
 
     private static Dialog sDialog;
     private static int sPage = GENERAL;
@@ -81,7 +81,7 @@ final class ShaderFxMenu {
 
     private final Activity activity;
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private Dialog dialog;
+    private Dialog dialog, rollHelp;
     private TextView statsView, particleStatus;
     private PerformancePage performance;             // while that page is shown
     private long lastWrite;
@@ -112,6 +112,7 @@ final class ShaderFxMenu {
         dialog.setContentView(buildWindow());
         dialog.setCanceledOnTouchOutside(false);
         dialog.setOnDismissListener(d -> {
+            if (rollHelp != null) rollHelp.dismiss();
             handler.removeCallbacksAndMessages(null);
             closePerformance();
             if (sDialog == d) sDialog = null;
@@ -324,6 +325,7 @@ final class ShaderFxMenu {
             case METER: buildMeterPage(body); break;
             case PARTY: buildPartyPage(body); break;
             case TIMER: buildTimerPage(body); break;
+            case COMMUNITY: buildCommunityPage(body); break;
             case PERFORMANCE: performance = new PerformancePage(body); break;
             default: buildGeneralPage(body); break;
         }
@@ -604,6 +606,133 @@ final class ShaderFxMenu {
         effectsLink(e, "party", PARTY);
     }
 
+    // ---- Community ---------------------------------------------------------------------------------
+    // Your server, then that server's community tools. NA (no server picked) shows nothing anywhere.
+    private void buildCommunityPage(LinearLayout root) {
+        Map<String, String> cfg = ShaderFxFiles.readConfig();
+        boolean epona = "epona".equals(cfg.get("community_server"));
+        LinearLayout s = card(root, "Server");
+        choice(s, "Server", Arrays.asList("NA", "Epona"), epona ? "Epona" : "NA", v -> {
+            ShaderFxFiles.setConfig("community_server", "Epona".equals(v) ? "epona" : "na");
+            applySettings();
+            rebuild();
+        });
+        if (!epona) {
+            note(s, "Pick your server to see its community tools. NA: none of them are shown.");
+            return;
+        }
+        LinearLayout b = card(root, "Epona");
+        toggle(b, "Banned players", "\"Banned\" over the party or raid frame of anyone on the Epona ban list",
+                !"0".equals(cfg.get("community_bans")), on -> setLive("community_bans", on));
+        toggle(b, "Mark rolls in chat", "Show [BANNED] or [NO ROLL] beside flagged rolls.",
+                !"0".equals(cfg.get("community_chat_rolls")), on -> setLive("community_chat_rolls", on));
+        note(b, "Ban list: Download/ShaderFx/epona_bans.txt. Edit it to add or remove names; temp bans end on their date.");
+        LinearLayout r = card(root, "No Roll check");
+        toggle(r, "No Roll check", "Show warnings on party and raid frames, including yours.",
+                !"0".equals(cfg.get("community_noroll")), on -> setLive("community_noroll", on));
+        LinearLayout actions = row(r);
+        TextView help = button("How No Roll Works");
+        help.setOnClickListener(v -> showRollHelp());
+        actions.addView(help, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        TextView reset = button("Reset Rollable");
+        reset.setOnClickListener(v -> {
+            ShaderFxRoll.resetRollable();
+            rebuild();
+        });
+        LinearLayout.LayoutParams resetParams = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        resetParams.leftMargin = dp(6);
+        actions.addView(reset, resetParams);
+        note(r, ShaderFxRoll.spawnStatus());
+        note(r, ShaderFxRoll.summary(SystemClock.uptimeMillis()));
+        button(r, "Refresh", v -> rebuild());
+    }
+
+    private void rollHelpSection(LinearLayout body, String title, String explanation) {
+        body.addView(heading(title, 14, ADDONS_COLOR), matchWrap(dp(12), dp(3)));
+        TextView detail = text(explanation, 14, TEXT);
+        detail.setLineSpacing(dp(2), 1f);
+        body.addView(detail, matchWrap(0, dp(2)));
+    }
+
+    private void showRollHelp() {
+        if (dialog == null || !dialog.isShowing() || rollHelp != null) return;
+        Dialog help = new Dialog(activity, android.R.style.Theme_Material_Dialog_NoActionBar);
+        help.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout panel = new LinearLayout(activity);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setBackground(flat(0xFF202024));
+
+        LinearLayout bar = row(panel);
+        bar.setBackground(flat(TOOLBAR));
+        bar.setPadding(dp(14), dp(6), dp(8), dp(6));
+        bar.addView(heading("How No Roll Works", 16, TEXT),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        TextView close = button("Close");
+        close.setMinHeight(dp(36));
+        close.setOnClickListener(v -> help.dismiss());
+        bar.addView(close);
+
+        ScrollView viewport = new ScrollView(activity);
+        viewport.setScrollbarFadingEnabled(false);
+        LinearLayout body = new LinearLayout(activity);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setPadding(dp(14), 0, dp(16), dp(16));
+        viewport.addView(body, new ScrollView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        panel.addView(viewport, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+
+        rollHelpSection(body, "Reading the frame",
+                "No Roll means the addon found a violation. Tap Refresh on the Epona page to see why. "
+                + "Players who pass keep their normal frame. A normal frame can also mean a check is pending or the player is out of range. "
+                + "The addon marks rolls locally. It never blocks a roll or awards loot.");
+        rollHelpSection(body, "Before the pull",
+                "The addon checks you and visible players inside the same spawn area about once a second. "
+                + "The default radius is 35 metres for the 155 to 215 sets and 80 metres for raids. "
+                + "For Crom, Thymea and Doomsgail, it saves the spawn the first time it sees the boss idle at full health. "
+                + "It checks gear on the first scan. Fixing gear clears the warning on the next scan, even if the boss is already up. "
+                + "A placeholder can teach the spawn location but cannot start a fight or lock a result.");
+        rollHelpSection(body, "When the boss engages",
+                "The addon detects a pull when the real boss enters combat or loses health. "
+                + "For each player, even a late arrival, the first combat scan records all gear except weapons. "
+                + "Swapping gear after that cannot add or clear a gear warning for those slots.");
+        rollHelpSection(body, "Main hand and offhand",
+                "Both weapon slots get 30 seconds from the pull or the player's first combat scan, whichever comes later. "
+                + "The first scan after that window records both slots. A player who joins 20 seconds into the fight "
+                + "gets checked for weapons around 50 seconds in.");
+        rollHelpSection(body, "Haste during combat",
+                "Where haste applies, the addon counts observed time without the effect. Refreshing in time clears the gap. "
+                + "Going over the grace period (60 seconds by default) locks in a warning, even if the player uses another elixir.");
+        rollHelpSection(body, "After the kill",
+                "When the addon sees the boss die, it locks the player list and all roll verdicts for 10 minutes. "
+                + "Gear changes and new fights cannot replace those results. Reset Rollable ends the lock early and clears "
+                + "everyone's No Roll warnings.");
+        rollHelpSection(body, "Checking a disputed roll",
+                "The kill report shows the last gear seen. A player may have swapped since the addon recorded the gear used "
+                + "for the verdict. Check the No Roll reasons in the report to see what triggered the warning.");
+        body.addView(text("Download/ShaderFx/roll_check.txt\nDownload/ShaderFx/epona_roll_rules.txt", 12, DIM),
+                matchWrap(dp(6), 0));
+
+        help.setContentView(panel);
+        help.setCanceledOnTouchOutside(true);
+        help.setOnDismissListener(d -> { if (rollHelp == d) rollHelp = null; });
+        help.setOnKeyListener((d, code, event) -> {
+            if (code != KeyEvent.KEYCODE_F9) return false;
+            if (event.getAction() == KeyEvent.ACTION_UP) d.dismiss();
+            return true;
+        });
+        Window win = help.getWindow();
+        win.setBackgroundDrawable(flat(TOOLBAR));
+        win.setDimAmount(0.35f);
+        win.addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
+        DisplayMetrics dm = activity.getResources().getDisplayMetrics();
+        win.setLayout(Math.min(dp(480), dm.widthPixels - dp(24)),
+                Math.min(dp(500), dm.heightPixels - dp(24)));
+        rollHelp = help;
+        help.show();
+        win.getDecorView().setSystemUiVisibility(activity.getWindow().getDecorView().getSystemUiVisibility());
+        win.clearFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
+    }
+
     // ---- Timers ------------------------------------------------------------------------------------
     // The list (tap one to change it, + to add), then the panel's settings. Adding / changing opens a
     // form in place of the list: name, time with big steppers and quick picks, colour, repeat.
@@ -618,6 +747,11 @@ final class ShaderFxMenu {
         Map<String, String> cfg = ShaderFxFiles.readConfig();
         List<ShaderFxTimers.Timer> timers = ShaderFxTimers.all();
         enable(root, "timers", "Your own countdowns: tap to start, pause and reset", "addon_timer", cfg, false);
+        LinearLayout boss = card(root, "Boss timers");
+        toggle(boss, "Start boss timers by themselves",
+                "When you kill a boss or see one die, its timer starts: respawn time, then its window",
+                "1".equals(cfg.get("addon_timer_boss")), on -> setLive("addon_timer_boss", on));
+        note(boss, "Bosses and their mob ids: Download/ShaderFx/boss_timers.txt");
         LinearLayout list = card(root, "Your timers");
         for (int i = 0; i < timers.size(); i++) {
             ShaderFxTimers.Timer t = timers.get(i);
@@ -650,7 +784,8 @@ final class ShaderFxMenu {
             LinearLayout texts = new LinearLayout(activity);
             texts.setOrientation(LinearLayout.VERTICAL);
             texts.addView(label(t.name));
-            texts.addView(text(ShaderFxTimers.clock(t.seconds * 1000L, false) + (t.repeat ? "  ·  repeats" : ""), 12, DIM));
+            texts.addView(text(ShaderFxTimers.clock(t.seconds * 1000L, false) + (t.repeat ? "  ·  repeats" : "")
+                    + (t.window > 0 ? "  ·  window " + ShaderFxTimers.clock(t.window * 1000L, false) : ""), 12, DIM));
             r.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
             if (i > 0) {  // move up in the list
                 TextView up = text("▲", 14, DIM);

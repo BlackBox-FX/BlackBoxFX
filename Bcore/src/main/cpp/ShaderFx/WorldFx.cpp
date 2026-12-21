@@ -26,6 +26,8 @@
 #include <functional>
 #include <set>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "xdl.h"
@@ -807,7 +809,7 @@ struct AddonApi {
     size_t nConv = 0, nAggro = 0, nIcons = 0, nMobData = 0, nLocked = 0;
     // status effects: CBasicNPC.m_statusEffects / CCharacter.m_currentStatusEffects (List<CCharacterStatusEffect>)
     size_t nEffects = 0, cEffects = 0, seLevel = 0, seExpiry = 0, seTpl = 0;
-    size_t tplName = 0, tplIcon = 0, tplType = 0, lvlAmount = 0, lvlDuration = 0;
+    size_t tplName = 0, tplIcon = 0, tplType = 0, tplId = 0, lvlAmount = 0, lvlDuration = 0;
     const void *serverTime = nullptr;  // CCharacter.get_ServerTime() (reads 0 - not usable)
     // the game's network clock, which effect expiry stamps use:
     // your character -> CCharacter.m_Controller -> CController.m_networkManager -> getServerTime()
@@ -1008,7 +1010,7 @@ void lookAddons() {
         gAd.seExpiry = instOff(kSe, "m_expiryTime");
         gAd.seTpl = instOff(kSe, "m_statusEffectTemplate");
     }
-    gAd.tplName = gAd.tplIcon = gAd.tplType = gAd.lvlAmount = gAd.lvlDuration = 0;
+    gAd.tplName = gAd.tplIcon = gAd.tplType = gAd.tplId = gAd.lvlAmount = gAd.lvlDuration = 0;
     {
         size_t n = gA.image_get_class_count(gGame);
         for (size_t i = 0; i < n; i++) {
@@ -1019,6 +1021,7 @@ void lookAddons() {
                 gAd.tplName = instOff(k, "Name");
                 gAd.tplIcon = instOff(k, "IconId");
                 gAd.tplType = instOff(k, "EffectType");
+                gAd.tplId = instOff(k, "Id");
             } else if (strcmp(nm, "StatusEffectLevel") == 0 && strcmp(ns, "Balance.Model.Templates.Status") == 0) {
                 gAd.lvlAmount = instOff(k, "Amount");
                 gAd.lvlDuration = instOff(k, "Duration");
@@ -1338,6 +1341,206 @@ void hookAggro() {
     void *code = mt ? *reinterpret_cast<void *const *>(mt) : nullptr;
     bool ok = code && hookFunction(code, (void *) my_HandleMessage, (void **) &orig_HandleMessage, "HandleMessage");
     LOGI("addons: aggro hook NetworkManager.HandleMessage %s", ok ? "ok" : "FAILED");
+}
+
+// ---- chat: rolls by flagged players (Community page) ---------------------------------------------
+// The server sends a roll as one line, "<name> rolled 92 out of 100", with no sender in front.
+// CChatTextWrapper.CalcProcessedText builds the line the chat window shows; after it, a roll whose
+// name is flagged (Java sends the list: ban list now, No Roll later) gets "[BANNED] " in front and a
+// colour none of your own chat channels use, through the game's own SetProcessedText.
+// Player chat can't fake it: there the sender's name is in front, and it has to be the rolled name.
+std::mutex gChatLock;
+std::unordered_map<std::string, std::string> gChatFlags;  // name key (no caps / spaces) -> label
+const void *mSetProcessed = nullptr;
+size_t oChatText = 0, oChatName = 0, oChatProcessed = 0, oChatChannel = 0;
+void *(*orig_CalcProcessed)(void *, void *, void *, void *, void *, void *, void *, void *) = nullptr;
+int gChatLogged = 0;
+
+std::string nameKey(const std::string &n) {
+    std::string k;
+    for (unsigned char c : n) if (!isspace(c)) k += (char) tolower(c);
+    return k;
+}
+
+bool allDigits(const std::string &t) {
+    if (t.empty()) return false;
+    for (unsigned char c : t) if (!isdigit(c)) return false;
+    return true;
+}
+
+// "<name> rolled <n> out of <m>" -> name, else ""
+std::string rollName(const std::string &t) {
+    size_t r = t.find(" rolled ");
+    if (r == std::string::npos || r == 0) return "";
+    size_t o = t.find(" out of ", r + 8);
+    if (o == std::string::npos) return "";
+    std::string a = t.substr(r + 8, o - r - 8), b = t.substr(o + 8);
+    while (!b.empty() && (b.back() == '.' || b.back() == ' ')) b.pop_back();
+    return allDigits(a) && allDigits(b) ? t.substr(0, r) : "";
+}
+
+// the text without the chat's colour codes: NGUI [rrggbb] [-] and rich text <color=...> </color>
+std::string plainText(const std::string &s) {
+    std::string o;
+    for (size_t i = 0; i < s.size();) {
+        if (s[i] == '[' && i + 7 < s.size() && s[i + 7] == ']') {
+            bool hex = true;
+            for (size_t k = 1; k <= 6; k++) hex &= isxdigit((unsigned char) s[i + k]) != 0;
+            if (hex) { i += 8; continue; }
+        }
+        if (s.compare(i, 3, "[-]") == 0) { i += 3; continue; }
+        if (s.compare(i, 7, "<color=") == 0 || s.compare(i, 8, "</color>") == 0) {
+            size_t e = s.find('>', i);
+            if (e != std::string::npos) { i = e + 1; continue; }
+        }
+        o += s[i++];
+    }
+    return o;
+}
+
+void *newString(const char *utf) {
+    static void *(*stringNew)(const char *) = nullptr;
+    static bool looked = false;
+    if (!looked) {
+        looked = true;
+        void *h = xdl_open("libil2cpp.so", XDL_DEFAULT);
+        if (h) load(h, "il2cpp_string_new", stringNew);
+    }
+    return stringNew ? stringNew(utf) : nullptr;
+}
+
+// The 8 chat colours in the game's options (GameSettings), as 0xRRGGBB; empty if they can't be read.
+std::vector<uint32_t> chatColours() {
+    std::vector<uint32_t> out;
+    void *gs = staticObj(fSInst);
+    if (!gs || !gKS) return out;
+    static const char *kNames[] = {"m_generalChatColor", "m_clanChatColor", "m_groupChatColor", "m_shoutChatColor",
+                                   "m_whisperOutgoingChatColor", "m_whisperIncomingChatColor", "m_abiltiesChatColor",
+                                   "m_systemChatColor"};
+    for (const char *n : kNames) {
+        void *f = findField(gKS, n);
+        if (!f || (gA.field_get_flags(f) & kFieldStatic)) continue;
+        std::string t = typeName(gA.field_get_type(f));
+        size_t off = gA.field_get_offset(f);
+        int r, g, b;
+        if (t.find("Color32") != std::string::npos) {
+            r = at<uint8_t>(gs, off); g = at<uint8_t>(gs, off + 1); b = at<uint8_t>(gs, off + 2);
+        } else if (t.find("Color") != std::string::npos) {
+            r = (int) lroundf(std::min(1.f, std::max(0.f, at<float>(gs, off))) * 255);
+            g = (int) lroundf(std::min(1.f, std::max(0.f, at<float>(gs, off + 4))) * 255);
+            b = (int) lroundf(std::min(1.f, std::max(0.f, at<float>(gs, off + 8))) * 255);
+        } else {
+            continue;
+        }
+        out.push_back((uint32_t) (r << 16 | g << 8 | b));
+    }
+    return out;
+}
+
+// red if none of your channels is near red, else the first of these none of them is near
+uint32_t flagColour() {
+    static const uint32_t kChoices[] = {0xFF3B3B, 0xFF3BFF, 0xFF8C00, 0x00E5FF};
+    std::vector<uint32_t> own = chatColours();
+    for (uint32_t c : kChoices) {
+        bool clash = false;
+        for (uint32_t o : own) {
+            int dr = (int) (c >> 16 & 255) - (int) (o >> 16 & 255), dg = (int) (c >> 8 & 255) - (int) (o >> 8 & 255),
+                db = (int) (c & 255) - (int) (o & 255);
+            if (dr * dr + dg * dg + db * db < 110 * 110) clash = true;
+        }
+        if (!clash) return c;
+    }
+    return kChoices[0];
+}
+
+// The marked line for a roll by a flagged player, or "" if this line isn't one. `line` is the text
+// to mark (the finished line or the raw text). Channel 4 is the server's own: there the name field
+// holds a number, not a player. Anywhere else the sender must be the player who rolled.
+std::string markedRoll(void *self, const std::string &line) {
+    std::string text = monoString(at<void *>(self, oChatText));
+    std::string who = rollName(plainText(text));
+    if (who.empty()) return "";
+    int channel = oChatChannel ? at<int32_t>(self, oChatChannel) : -1;
+    std::string sender = oChatName ? monoString(at<void *>(self, oChatName)) : "";
+    if (channel != 4 && nameKey(sender) != nameKey(who)) return "";  // someone typed it in chat
+    std::string label;
+    {
+        std::lock_guard<std::mutex> l(gChatLock);
+        auto f = gChatFlags.find(nameKey(who));
+        if (f == gChatFlags.end()) return "";
+        label = f->second;
+    }
+    std::string shown = plainText(line.empty() ? text : line);
+    if (shown.find("[" + label + "]") != std::string::npos) return "";  // done already
+    char col[8];
+    snprintf(col, sizeof(col), "%06X", flagColour() & 0xFFFFFF);
+    bool rich = line.find("<color") != std::string::npos;
+    LOGI("chat: flagged roll by %s (%s), colour %s", who.c_str(), label.c_str(), col);
+    return rich ? std::string("<color=#") + col + ">[" + label + "] " + shown + "</color>"
+                : std::string("[") + col + "][" + label + "] " + shown + "[-]";
+}
+
+bool gCalcReturnsString = false;
+const void *mSetText = nullptr;
+
+void logChatLine(void *self, void *ret) {
+    if (!config().debugFiles || gChatLogged >= 40) return;
+    gChatLogged++;
+    LOGI("chat: ch=%d name=[%s] text=[%s] shown=[%s] returned=[%s]", oChatChannel ? at<int32_t>(self, oChatChannel) : -1,
+         oChatName ? monoString(at<void *>(self, oChatName)).c_str() : "",
+         monoString(at<void *>(self, oChatText)).c_str(), monoString(at<void *>(self, oChatProcessed)).c_str(),
+         gCalcReturnsString && ret ? monoString(ret).c_str() : "-");
+}
+
+void *my_CalcProcessed(void *a, void *b, void *c, void *d, void *e, void *f, void *g, void *h) {
+    if (!a || !oChatText) return orig_CalcProcessed(a, b, c, d, e, f, g, h);
+    if (gCalcReturnsString) {  // the finished line comes back: hand back the marked one instead
+        void *r = orig_CalcProcessed(a, b, c, d, e, f, g, h);
+        logChatLine(a, r);
+        std::string m = r ? markedRoll(a, monoString(r)) : "";
+        if (!m.empty()) {
+            if (void *str = newString(m.c_str())) return str;
+        }
+        return r;
+    }
+    // otherwise mark the raw text first, so the line is built from it
+    if (mSetText) {
+        std::string m = markedRoll(a, "");
+        if (!m.empty()) {
+            if (void *str = newString(m.c_str())) {
+                void *args[1] = {str};
+                invoke(mSetText, a, args);
+            }
+        }
+    }
+    void *r = orig_CalcProcessed(a, b, c, d, e, f, g, h);
+    logChatLine(a, r);
+    return r;
+}
+
+void hookChat() {
+    void *k = findClass("CChatTextWrapper");
+    if (!k) {
+        LOGW("addons: chat hook: CChatTextWrapper not found");
+        return;
+    }
+    oChatText = instOff(k, "m_theText");
+    oChatName = instOff(k, "m_theName");
+    oChatProcessed = instOff(k, "m_processedText");
+    oChatChannel = instOff(k, "m_textChannel");
+    mSetProcessed = findMethod(k, "SetProcessedText", 1);
+    mSetText = findMethod(k, "SetText", 1);
+    const void *calc = findMethod(k, "CalcProcessedText", -1);
+    std::string ret = calc ? typeName(gA.method_get_return_type(calc)) : "";
+    gCalcReturnsString = ret == "System.String";
+    std::string sig;
+    for (uint32_t i = 0; calc && i < gA.method_get_param_count(calc); i++)
+        sig += (i ? ", " : "") + typeName(gA.method_get_param(calc, i));
+    void *code = calc ? *reinterpret_cast<void *const *>(calc) : nullptr;
+    bool ok = code && oChatText && gA.method_get_param_count(calc) <= 6 &&
+              hookFunction(code, (void *) my_CalcProcessed, (void **) &orig_CalcProcessed, "CalcProcessedText");
+    LOGI("addons: chat hook %s CChatTextWrapper.CalcProcessedText(%s) %s (text 0x%zx name 0x%zx shown 0x%zx set-text %d)",
+         ret.c_str(), sig.c_str(), ok ? "ok" : "FAILED", oChatText, oChatName, oChatProcessed, mSetText ? 1 : 0);
 }
 
 // Per player: 3 = a monster is on them, 2 = on them but someone is within 10% of taking it,
@@ -1931,7 +2134,7 @@ void readParty(void *g) {
     void *party = gAd.gParty ? at<void *>(g, gAd.gParty) : nullptr;
     int members = listCount(party);
     readClocks(pl, in.clocks);
-    if (pl && (members > 0 || config().addonPartySolo)) {  // you first
+    if (pl && (members > 0 || config().addonPartySolo || config().addonRaid)) {  // you first
         void *det = (myData && gAd.dDetails) ? at<void *>(myData, gAd.dDetails) : nullptr;
         int hp = det && gAd.hHealth ? at<int32_t>(det, gAd.hHealth) : 0, mhp = det && gAd.hMaxHealth ? at<int32_t>(det, gAd.hMaxHealth) : 0;
         int en = det && gAd.hEnergy ? at<int32_t>(det, gAd.hEnergy) : 0, men = det && gAd.hMaxEnergy ? at<int32_t>(det, gAd.hMaxEnergy) : 0;
@@ -1971,6 +2174,7 @@ void readParty(void *g) {
             if (!(m.d2 <= keep * keep)) continue;
             m.kind = 'R';
             m.id = at<int32_t>(pc, gAd.pId);
+            if (myId && (uint32_t) m.id == myId) continue;
             m.cls = gAd.pClass ? at<int32_t>(pc, gAd.pClass) : -1;
             m.level = gAd.pLevel ? at<int32_t>(pc, gAd.pLevel) : 0;
             m.hp = percent(pc);
@@ -2737,6 +2941,240 @@ void startJobs() {
 
 std::atomic<bool> gAddonInWorld{false}, gAddonInCombat{false};
 
+// ---- boss timers ------------------------------------------------------------------------------
+// Every enemy near you, by server id: was it alive when we last looked? One that goes from alive to
+// 0 hp died in front of you (you killed it or watched it die): "K|template" for the timers panel,
+// which knows which templates are bosses (ShaderFxBosses.java). A corpse you walk up to was never
+// seen alive, so it starts nothing. Only mobs within your render distance (world_entity_distance)
+// count: the server tells the client about most of the zone, and a kill you couldn't see must not
+// start a timer. g = nullptr forgets everything.
+// How far you can see characters: the game draws them out to 45 m; world tweaks raise that to
+// world_entity_distance. Boss timers and the roll check only use what's within this.
+float renderRange() {
+    return config().worldTweaks ? std::max(45.0f, config().worldEntityDistance.load()) : 45.0f;
+}
+
+std::mutex gKillLock;
+std::string gKills;  // "K|..." lines not yet taken by addonsSnapshot (gKillLock)
+void watchBossDeaths(void *g) {
+    static std::unordered_map<int32_t, bool> alive;  // server id -> alive last time
+    static std::unordered_map<int32_t, bool> next;
+    next.clear();
+    void *list = (g && gAd.gMobs) ? at<void *>(g, gAd.gMobs) : nullptr;
+    if (!list || !gAd.nId || !gAd.nTpl || !gAd.nCurHp || !gAd.nMaxHp) {
+        alive.clear();
+        return;
+    }
+    void *player = gAd.gPlayer ? at<void *>(g, gAd.gPlayer) : nullptr;
+    void *boxed = (player && gAd.getPos) ? invoke(gAd.getPos, player) : nullptr;
+    if (!boxed || !gAd.nPos) {  // can't tell what's near you: count nothing
+        alive.clear();
+        return;
+    }
+    float me[3];
+    memcpy(me, gA.object_unbox(boxed), sizeof(me));
+    const float range = renderRange();
+    std::string died;
+    for (int i = 0, n = listCount(list); i < n && i < 1500; i++) {
+        void *e = listItem(list, i);
+        if (!e) continue;
+        if (gAd.nConv && at<int32_t>(e, gAd.nConv) >= 0) continue;  // NPCs you talk to
+        const float *p = &at<float>(e, gAd.nPos);
+        float dx = p[0] - me[0], dz = p[2] - me[2];
+        if (dx * dx + dz * dz > range * range) continue;  // out of sight: forgotten, so its death counts for nothing
+        int cur = at<int32_t>(e, gAd.nCurHp), mx = at<int32_t>(e, gAd.nMaxHp);
+        if (mx <= 0) continue;
+        int32_t id = at<int32_t>(e, gAd.nId);
+        bool now = cur > 0;
+        auto it = alive.find(id);
+        if (!now && it != alive.end() && it->second)
+            died += "K|" + std::to_string(at<int32_t>(e, gAd.nTpl)) + "\n";
+        next[id] = now;
+    }
+    alive.swap(next);
+    if (died.empty()) return;
+    std::lock_guard<std::mutex> l(gKillLock);
+    if (gKills.size() < 4000) gKills += died;  // nobody reading (panel closed): don't grow for ever
+}
+
+// ---- No Roll check (Community tab: ShaderFxRoll.java) ----------------------------------------
+// Java names the bosses with roll rules and the haste elixir effects (addonsRollWatch). Once a
+// second: every one of those bosses within your render distance, and while one is there, every
+// player within it with class, haste (one of those effects on them) and the item in each gear slot
+// (CBasicPC.m_equipment: 0 main hand .. 14 necklace; the real item templates). An item not sent yet
+// goes first, with its name and level requirement (CItemManager). Read only.
+// Spawn areas (Java's "A <#> <zone> <x> <y> <z> <radius> <raid>" lines, sets and raids): while you stand
+// in one, the players in it are sent too, boss up or not.
+//   XT  /  XA|area #  /  XB|template|hp|max hp|in combat|zone|x|y|z  /  XI|item|level|name
+//   XG|class|haste|ids|in your area 0/1|name  /  XE
+struct RollArea { int index, zone; float x, y, z, radius; int raid; };
+std::mutex gRollLock;
+std::unordered_set<int32_t> gRollBosses, gRollHaste, gRollRaids;  // gRollLock
+std::vector<RollArea> gRollAreas;                     // gRollLock
+std::string gRollOut;                                // gRollLock: lines not yet taken by addonsSnapshot
+std::string cleanField(std::string t) {
+    for (char &c : t)
+        if (c == '|' || c == '\n' || c == '\r') c = ' ';
+    return t;
+}
+void watchRolls(void *g) {
+    std::unordered_set<int32_t> bosses, haste, raids;
+    std::vector<RollArea> areas;
+    {
+        std::lock_guard<std::mutex> l(gRollLock);
+        if (gRollBosses.empty()) return;
+        bosses = gRollBosses;
+        haste = gRollHaste;
+        raids = gRollRaids;
+        areas = gRollAreas;
+    }
+    static size_t oEquip = 0, oItems = 0, oInventory = 0, oWorn = 0;
+    static void *fCtrl = nullptr;
+    static const void *mName = nullptr, *mLevel = nullptr, *mTemplate = nullptr;
+    static bool looked = false;
+    static std::unordered_set<int32_t> sent;
+    if (!looked) {
+        looked = true;
+        oInventory = instOff(findClass("CCharacterData"), "m_Inventory");
+        if (void *k = findClass("CInventory")) {
+            oWorn = instOff(k, "m_EquipedItems");
+            mTemplate = findMethod(k, "GetEquipmentTemplateId", 1);
+        }
+        if (void *k = findClass("CBasicPC")) oEquip = instOff(k, "m_equipment");
+        if (void *k = findClass("CItemManager")) {
+            mName = findMethod(k, "GetItemName", 1);
+            mLevel = findMethod(k, "GetMinLevel", 1);
+        }
+        if (void *k = findClass("CController")) {  // CController.instance.m_masterItemsManager
+            fCtrl = staticField(k, "instance");
+            oItems = instOff(k, "m_masterItemsManager");
+        }
+        LOGI("addons: roll check gear 0x%zx items %d/0x%zx name %d level %d effect id 0x%zx", oEquip, !!fCtrl, oItems, !!mName,
+             !!mLevel, gAd.tplId);
+    }
+    void *player = gAd.gPlayer ? at<void *>(g, gAd.gPlayer) : nullptr;
+    void *boxed = (player && gAd.getPos) ? invoke(gAd.getPos, player) : nullptr;
+    void *mobs = gAd.gMobs ? at<void *>(g, gAd.gMobs) : nullptr;
+    if (!boxed) return;
+    if (!gAd.nPos || !gAd.nTpl) mobs = nullptr;  // camping also works with no mob list
+    float me[3];
+    memcpy(me, gA.object_unbox(boxed), sizeof(me));
+    const float range = renderRange(), r2 = range * range;
+    auto near = [&](const float *p, bool raid) {
+        float dx = p[0] - me[0], dz = p[2] - me[2];
+        return dx * dx + dz * dz <= (raid ? std::max(r2, 48.f * 48.f) : r2);
+    };
+    std::string out = "XT\n";
+    char buf[160];
+    bool any = false;
+    // the spawn area you stand in (your zone, within its radius, about the same floor)
+    void *myData = gAd.cData ? at<void *>(player, gAd.cData) : nullptr;
+    int zone = myData && gAd.dZone ? at<int32_t>(myData, gAd.dZone) : 0;
+    const RollArea *area = nullptr;
+    auto inArea = [](const RollArea &a, const float *p) {
+        float dx = p[0] - a.x, dz = p[2] - a.z;
+        return dx * dx + dz * dz <= a.radius * a.radius && fabsf(p[1] - a.y) < 15;
+    };
+    float closest = 0;
+    for (const RollArea &a : areas) {
+        if (zone != a.zone || !inArea(a, me)) continue;
+        float dx = me[0] - a.x, dz = me[2] - a.z;
+        float distance2 = dx * dx + dz * dz;
+        if (!area || distance2 < closest) {
+            area = &a;
+            closest = distance2;
+        }
+    }
+    static int loggedZone = -1, loggedArea = -1;
+    if (zone != loggedZone || loggedArea != (area ? area->index : -1)) {
+        loggedArea = area ? area->index : -1;
+        loggedZone = zone;
+        LOGI("roll: zone %d at %.1f %.1f %.1f%s", zone, me[0], me[1], me[2], area ? " (in a spawn area)" : "");
+    }
+    if (area) {
+        out += "XA|" + std::to_string(area->index) + "\n";
+        any = true;
+    }
+    for (int i = 0, n = listCount(mobs); i < n && i < 1500; i++) {
+        void *e = listItem(mobs, i);
+        if (!e) continue;
+        const int32_t id = at<int32_t>(e, gAd.nTpl);
+        if (!bosses.count(id) || !near(&at<float>(e, gAd.nPos), raids.count(id) != 0)) continue;
+        const float *pos = &at<float>(e, gAd.nPos);
+        snprintf(buf, sizeof(buf), "XB|%d|%d|%d|%d|%d|%.9g|%.9g|%.9g\n",
+                 at<int32_t>(e, gAd.nTpl), gAd.nCurHp ? at<int32_t>(e, gAd.nCurHp) : 0,
+                 gAd.nMaxHp ? at<int32_t>(e, gAd.nMaxHp) : 0, gAd.nCombat ? (int) at<bool>(e, gAd.nCombat) : 0,
+                 gAd.nCombat ? zone : 0, pos[0], pos[1], pos[2]);
+        out += buf;
+        any = true;
+    }
+    void *pcs = gAd.gPcs ? at<void *>(g, gAd.gPcs) : nullptr;
+    void *ctrl = fCtrl ? staticObj(fCtrl) : nullptr;
+    void *items = (ctrl && oItems) ? at<void *>(ctrl, oItems) : nullptr;
+    auto emitGear = [&](const int32_t *gear, void *fx, int cls, const std::string &name, bool here) {
+        std::string ids;
+        for (int slot = 0; slot < 15; slot++) {
+            int32_t id = gear[slot];
+            if (slot) ids += ',';
+            ids += std::to_string(id);
+            if (id <= 0 || !items || !mName || sent.count(id)) continue;
+            void *args[1] = {&id};
+            void *nm = invoke(mName, items, args);
+            void *lv = mLevel ? invoke(mLevel, items, args) : nullptr;
+            int level = lv ? *reinterpret_cast<int32_t *>(gA.object_unbox(lv)) : -1;
+            if (nm && lv) sent.insert(id);
+            out += "XI|" + std::to_string(id) + "|" + std::to_string(level) + "|" + cleanField(nm ? monoString(nm) : "") + "\n";
+        }
+        bool hasted = false;
+        for (int k = 0, m = listCount(fx); k < m && k < 80 && !hasted && gAd.seTpl && gAd.tplId; k++) {
+            void *se = listItem(fx, k);
+            void *tpl = se ? at<void *>(se, gAd.seTpl) : nullptr;
+            hasted = tpl && haste.count(at<int32_t>(tpl, gAd.tplId));
+        }
+        out += "XG|" + classTypeName(cls) + "|" + (hasted ? "1" : "0") + "|" +
+               ids + "|" + (here ? "1" : "0") + "|" + cleanField(name) + "\n";
+    };
+    // The local character owns a CInventory, not a CBasicPC array of template IDs.
+    std::string selfName = any && myData && gAd.dName ? monoString(at<void *>(myData, gAd.dName)) : "";
+    void *inventory = !selfName.empty() && oInventory ? at<void *>(myData, oInventory) : nullptr;
+    void *worn = inventory && oWorn ? at<void *>(inventory, oWorn) : nullptr;
+    if (worn && at<uintptr_t>(worn, 0x18) >= 15 && mTemplate && gAd.dClass && gAd.cEffects) {
+        int32_t gear[15] = {};
+        bool valid = true;
+        for (int32_t slot = 0; slot < 15; ++slot) {
+            if (!at<void *>(worn, 0x20 + slot * sizeof(void *))) continue;
+            void *args[] = {&slot};
+            gear[slot] = boxedInt(invoke(mTemplate, inventory, args));
+            if (gear[slot] <= 0) { valid = false; break; }  // unreadable isn't empty
+        }
+        if (valid) emitGear(gear, at<void *>(player, gAd.cEffects), at<int32_t>(myData, gAd.dClass),
+                            selfName, area != nullptr);
+    }
+    if (any && oEquip && gAd.pPos && gAd.pName && pcs) {
+        for (int i = 0, n = listCount(pcs); i < n && i < 400; i++) {
+            void *pc = listItem(pcs, i);
+            if (!pc) continue;
+            const float *pos = &at<float>(pc, gAd.pPos);
+            bool inside = area && inArea(*area, pos);
+            // Raid radius is measured from the boss spawn. Two campers can be 96 m apart.
+            if (!near(pos, false) && !(inside && area->raid)) continue;
+            std::string name = monoString(at<void *>(pc, gAd.pName));
+            if (name.empty() || name == selfName) continue;
+            void *arr = at<void *>(pc, oEquip);
+            if (!arr || at<uintptr_t>(arr, 0x18) < 15) continue;  // unreadable gear is not 15 empty slots
+            int32_t gear[15];
+            for (int slot = 0; slot < 15; ++slot)
+                gear[slot] = at<int32_t>(arr, 0x20 + (size_t) slot * 4);
+            emitGear(gear, gAd.pEffects ? at<void *>(pc, gAd.pEffects) : nullptr,
+                     gAd.pClass ? at<int32_t>(pc, gAd.pClass) : -1, name,
+                     inside);
+        }
+    }
+    out += "XE\n";
+    std::lock_guard<std::mutex> l(gRollLock);
+    if (gRollOut.size() < 100000) gRollOut += out;  // nobody reading: don't grow for ever
+}
+
 void addonsOnMainThread() {
     void *g = staticObj(fGInst);
     if ((!config().addonNameplates || !config().addonHideGameNames) && !gHiddenLabels.empty())
@@ -2746,7 +3184,10 @@ void addonsOnMainThread() {
         maintainAggro(nullptr, nullptr);
         tracking = false;
     }
-    if (!config().addonNameplates && !config().addonMeter && !config().addonParty && !config().addonTimer) return;
+    if (!config().addonNameplates && !config().addonMeter && !config().addonParty && !config().addonTimer) {
+        std::lock_guard<std::mutex> l(gRollLock);
+        if (gRollBosses.empty()) return;
+    }
     lookAddons();
     void *pl = (g && gAd.gPlayer) ? at<void *>(g, gAd.gPlayer) : nullptr;
     if (config().addonAggro) {
@@ -2770,6 +3211,19 @@ void addonsOnMainThread() {
         gMeterWaiting = true;
     }
     if (config().addonParty && pl && due(nextParty, 1.0 / 30)) readParty(g);
+    static double nextBoss = 0;
+    static bool watching = false;
+    if (config().addonTimer && config().addonTimerBoss && pl) {
+        if (due(nextBoss, 0.25)) {
+            watchBossDeaths(g);
+            watching = true;
+        }
+    } else if (watching) {  // switched off, or out of the world: forget who was alive
+        watchBossDeaths(nullptr);
+        watching = false;
+    }
+    static double nextRoll = 0;
+    if (pl && due(nextRoll, 1.0)) watchRolls(g);
     if (config().addonParty) handleSelectRequest(g);
     startJobs();
 }
@@ -2914,7 +3368,109 @@ void attachRenderEvent() {
     if (logs++ < 20) LOGI("render event: attached to the game camera");
 }
 
+// ---- work the game does twice -------------------------------------------------------------------
+// Only left out when the result is known to be the same. config skip_repeats=0 turns it off.
+#if defined(__aarch64__)
+
+// The message box in the middle of the screen sets its text again every frame, and TMP_Text.SetText lays the
+// text out from scratch each time. The first repeats still go through, so that the box can settle around new text.
+constexpr int kSettle = 3;
+void (*orig_TextBoxUpdate)(void *, const void *) = nullptr;
+void (*orig_SetText)(void *, void *, const void *) = nullptr;
+size_t oTmpText = 0;
+bool gInTextBox = false;
+int gTextsSkipped = 0, gLabelsSkipped = 0, gLabelsDone = 0;
+
+void my_TextBoxUpdate(void *self, const void *method) {
+    gInTextBox = true;
+    orig_TextBoxUpdate(self, method);
+    gInTextBox = false;
+}
+
+bool sameString(void *a, void *b) {
+    if (a == b) return true;
+    if (!a || !b) return false;
+    int n = at<int32_t>(a, 16);  // length, then UTF-16
+    return n == at<int32_t>(b, 16) && memcmp(&at<char>(a, 20), &at<char>(b, 20), (size_t) n * 2) == 0;
+}
+
+void my_SetText(void *self, void *text, const void *method) {
+    static void *last = nullptr;
+    static int repeats = 0;
+    if (gInTextBox && self && config().skipRepeats) {
+        bool same = self == last && sameString(at<void *>(self, oTmpText), text);
+        last = self;
+        repeats = same ? repeats + 1 : 0;
+        if (repeats > kSettle) {
+            repeats = kSettle + 1;
+            gTextsSkipped++;
+            return;
+        }
+    }
+    orig_SetText(self, text, method);
+}
+
+// Every creature's name label is turned to the camera twice a frame, after it turns and after it moves. The label
+// hangs on the creature and follows it anyway: the second time only matters if the creature turned or the label
+// was switched on or off or resized in between.
+struct LabelDone { void *model; uint32_t frame; uint32_t angle, scale; uint8_t active; };
+LabelDone gLabelDone[1024] = {};
+uint32_t gGameFrame = 1;
+constexpr size_t kLabelActive = 0x108, kLabelAngle = 0x114, kLabelScale = 0xf4;
+void (*orig_LabelAngle)(void *, void *, const void *) = nullptr;
+
+void my_LabelAngle(void *model, void *game, const void *method) {
+    if (model && config().skipRepeats) {
+        LabelDone now = {model, gGameFrame, at<uint32_t>(model, kLabelAngle), at<uint32_t>(model, kLabelScale),
+                         at<uint8_t>(model, kLabelActive)};
+        LabelDone &was = gLabelDone[((uintptr_t) model >> 4) * 2654435761u >> 22 & 1023];
+        if (was.model == now.model && was.frame == now.frame && was.angle == now.angle && was.scale == now.scale &&
+            was.active == now.active) {
+            gLabelsSkipped++;
+            return;
+        }
+        was = now;
+    }
+    gLabelsDone++;
+    orig_LabelAngle(model, game, method);
+}
+
+void hookRepeats() {
+    auto codeOf = [](void *k, const char *name, int params) {
+        const void *m = k ? findMethod(k, name, params) : nullptr;
+        return m ? *reinterpret_cast<void *const *>(m) : nullptr;
+    };
+    void *tmp = findClassIn("Unity.TextMeshPro.dll", "TMPro", "TMP_Text"), *setText = nullptr, *it = nullptr;
+    while (const void *m = tmp ? gA.class_get_methods(tmp, &it) : nullptr) {
+        if (strcmp(gA.method_get_name(m), "SetText") == 0 && gA.method_get_param_count(m) == 1 &&
+            typeName(gA.method_get_param(m, 0)) == "System.String") setText = *reinterpret_cast<void *const *>(m);
+    }
+    oTmpText = instOff(tmp, "m_text");
+    void *update = codeOf(findClass("CInGameTextBox"), "Update", 0);
+    bool texts = oTmpText && setText && update &&
+                 hookFunction(setText, (void *) my_SetText, (void **) &orig_SetText, "TMP_Text.SetText") &&
+                 hookFunction(update, (void *) my_TextBoxUpdate, (void **) &orig_TextBoxUpdate, "CInGameTextBox.Update");
+    // the label's fields have no readable names: make sure the code still reads them from the same places
+    auto *label = static_cast<const uint32_t *>(codeOf(findClass("CMD5_Model"), "setFloatyLabelAngle", 1));
+    bool known = label && label[0x210 / 4] == 0x39442268 && label[0x264 / 4] == 0xbd411660 && label[0x294 / 4] == 0xbd40f662;
+    bool labels = known && hookFunction((void *) label, (void *) my_LabelAngle, (void **) &orig_LabelAngle,
+                                        "CMD5_Model.setFloatyLabelAngle");
+    LOGI("repeats: message box %s, name labels %s", texts ? "ok" : "left alone", labels ? "ok" : "left alone");
+}
+
+void reportRepeats(int frames) {
+    LOGI("repeats: a frame, %.2f message texts left out, name labels %.1f turned and %.1f left out",
+         (double) gTextsSkipped / frames, (double) gLabelsDone / frames, (double) gLabelsSkipped / frames);
+    gTextsSkipped = gLabelsDone = gLabelsSkipped = 0;
+}
+#else
+uint32_t gGameFrame = 1;
+void hookRepeats() {}
+void reportRepeats(int) {}
+#endif
+
 void my_CtrlUpdate(void *self, const void *method) {
+    ++gGameFrame;
     orig_CtrlUpdate(self, method);
     worldTick();
 }
@@ -2982,8 +3538,10 @@ void *worldThread(void *) {
     resolve();
     hookDamage();
     hookAggro();
+    hookChat();
     if (config().worldTweaks) hookSceneryRange();
     hookFreezeSources();
+    hookRepeats();
     gReadyForTicks = true;
     void *ctrl = findClass("CController");
     const void *upd = ctrl ? findMethod(ctrl, "Update", 0) : nullptr;
@@ -2999,6 +3557,51 @@ void *worldThread(void *) {
 }
 
 }  // namespace
+
+// Java: the names to flag in chat rolls, one "name key\tLABEL" a line (replaces the list).
+// "B <boss template ids>\nH <haste effect ids>\n" from ShaderFxRoll; "" stops the roll check.
+void addonsRollWatch(const std::string &spec) {
+    std::unordered_set<int32_t> bosses, haste, raids;
+    std::vector<RollArea> areas;
+    size_t pos = 0;
+    while (pos < spec.size()) {
+        size_t e = spec.find('\n', pos);
+        std::string ln = spec.substr(pos, e == std::string::npos ? std::string::npos : e - pos);
+        RollArea a{};
+        if (ln.rfind("A ", 0) == 0 &&
+            sscanf(ln.c_str() + 2, "%d %d %f %f %f %f %d", &a.index, &a.zone, &a.x, &a.y, &a.z, &a.radius, &a.raid) >= 6)
+            areas.push_back(a);
+        std::unordered_set<int32_t> *into = ln.rfind("B", 0) == 0 ? &bosses : ln.rfind("H", 0) == 0 ? &haste : ln.rfind("R", 0) == 0 ? &raids : nullptr;
+        if (into) {
+            const char *c = ln.c_str() + 1;
+            char *end = nullptr;
+            for (long v = strtol(c, &end, 10); end != c; c = end, v = strtol(c, &end, 10)) into->insert((int32_t) v);
+        }
+        if (e == std::string::npos) break;
+        pos = e + 1;
+    }
+    std::lock_guard<std::mutex> l(gRollLock);
+    gRollBosses.swap(bosses);
+    gRollHaste.swap(haste);
+    gRollRaids.swap(raids);
+    gRollAreas.swap(areas);
+    if (gRollBosses.empty()) gRollOut.clear();
+}
+
+void addonsChatFlags(const std::string &list) {
+    std::unordered_map<std::string, std::string> m;
+    size_t pos = 0;
+    while (pos < list.size()) {
+        size_t e = list.find('\n', pos);
+        std::string ln = list.substr(pos, e == std::string::npos ? std::string::npos : e - pos);
+        size_t t = ln.find('\t');
+        if (t != std::string::npos && t > 0) m[nameKey(ln.substr(0, t))] = ln.substr(t + 1);
+        if (e == std::string::npos) break;
+        pos = e + 1;
+    }
+    std::lock_guard<std::mutex> l(gChatLock);
+    gChatFlags.swap(m);
+}
 
 std::string gameMethodAt(uintptr_t address) {
     size_t count = 0;
@@ -3068,12 +3671,28 @@ void worldTick() {
         if (config().stats)
             LOGI("game thread: BlackBox FX takes %.3f ms a frame; overlays %.3f ms a frame on %s (%d frames)",
                  spent * 1000 / frames, work / frames, config().addonThread ? "our own thread" : "the same thread (included)", frames);
+        if (config().stats) reportRepeats(frames);
         spent = 0;
         frames = 0;
     }
 }
 
 int addonsVersion() { return gVersion; }
+
+// Boss deaths seen since the last snapshot: each one is handed over once.
+std::string takeKills() {
+    std::lock_guard<std::mutex> l(gKillLock);
+    std::string k;
+    k.swap(gKills);
+    return k;
+}
+
+std::string takeRolls() {
+    std::lock_guard<std::mutex> l(gRollLock);
+    std::string k;
+    k.swap(gRollOut);
+    return k;
+}
 
 std::string addonsSnapshot() {
     std::lock_guard<std::mutex> l(gSnapLock);
@@ -3082,7 +3701,8 @@ std::string addonsSnapshot() {
     return std::string("V|1\n") + (gAddonInWorld ? (gAddonInCombat ? "W|1|1\n" : "W|1|0\n") : "") + gPlates +
            (config().addonMeter && gAddonInWorld ? gMeter : std::string()) +
            (config().addonParty && gAddonInWorld ? gParty : std::string()) +
-           (!gSelectNote.empty() && nowSec() - gSelectNoteAt < 2.0 ? "N|" + gSelectNote + "\n" : std::string());
+           (!gSelectNote.empty() && nowSec() - gSelectNoteAt < 2.0 ? "N|" + gSelectNote + "\n" : std::string()) +
+           takeKills() + takeRolls();
 }
 
 void addonsMeterReset() {
