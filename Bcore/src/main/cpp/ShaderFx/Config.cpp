@@ -3,7 +3,9 @@
 
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
+#include <cerrno>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -110,7 +112,20 @@ bool hookFunction(void *address, void *replacement, void **orig, const char *wha
     if (address == nullptr) return false;
     std::lock_guard<std::mutex> g(hookLock);
     if (hooked.count(address)) return false;
-    if (DobbyHook(address, replacement, orig) != 0) {
+    // Dobby writes up to 16 bytes at the function but only makes the page it starts on writable.
+    // A function within 16 bytes of a page end (seen on a Galaxy S21 FE, Android 14) then crashes
+    // the game on start: make the next page writable too, and put it back after.
+    const uintptr_t page = (uintptr_t) sysconf(_SC_PAGESIZE);
+    const uintptr_t start = (uintptr_t) address & ~(page - 1), next = start + page;
+    const bool spans = (uintptr_t) address + 16 > next;
+    if (spans && mprotect((void *) next, page, PROT_READ | PROT_WRITE | PROT_EXEC) != 0)
+        LOGE("hook %s at %p: next page not writable (%d)", what, address, errno);
+    const int rc = DobbyHook(address, replacement, orig);
+    if (spans) {
+        mprotect((void *) next, page, PROT_READ | PROT_EXEC);
+        __builtin___clear_cache((char *) next, (char *) next + 16);
+    }
+    if (rc != 0) {
         LOGE("failed to hook %s at %p", what, address);
         return false;
     }
