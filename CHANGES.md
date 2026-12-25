@@ -8,7 +8,7 @@ were changed or added; each modified file also carries a short notice.
 
 | File | Purpose |
 |---|---|
-| `Bcore/src/main/cpp/ShaderFx/*` | ShaderFx native library (`libshaderfx.so`): post-processing, render upgrades, heat guard, safe mode |
+| `Bcore/src/main/cpp/ShaderFx/*` | ShaderFx native library (`libshaderfx.so`): post-processing, render upgrades, heat guard, addons and faster versions of game systems for Celtic Heroes |
 | `Bcore/src/main/java/top/niunaijun/blackbox/closecode/ShaderFx*.java` | Loader glue, in-game menu, gestures, config/preset file access, launch guard |
 | `app/src/main/res/xml/game_mode_config.xml` | Android game-mode configuration |
 | `NOTICE`, `CHANGES.md`, `.github/workflows/build.yml` | Licence notices, this file, CI build |

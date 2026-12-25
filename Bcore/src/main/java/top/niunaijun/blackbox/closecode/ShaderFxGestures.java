@@ -13,10 +13,8 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 
-import top.niunaijun.blackbox.utils.Slog;
 
 final class ShaderFxGestures implements Application.ActivityLifecycleCallbacks {
-    private static final String TAG = "ShaderFx";
     private static final long MAX_TAP_MS = 500;
 
     static void install(Application application) {
@@ -45,7 +43,6 @@ final class ShaderFxGestures implements Application.ActivityLifecycleCallbacks {
                 Window.Callback.class.getClassLoader(),
                 new Class<?>[]{Window.Callback.class},
                 new TouchObserver(activity, current)));
-        Slog.d(TAG, "gesture controls attached to " + activity.getClass().getName());
         if (isUnityActivity(activity.getClass())) ShaderFxAddons.attach(activity);
     }
 
@@ -71,8 +68,7 @@ final class ShaderFxGestures implements Application.ActivityLifecycleCallbacks {
                     && args.length == 1 && args[0] instanceof MotionEvent) {
                 try {
                     observe((MotionEvent) args[0]);
-                } catch (Throwable t) {
-                    Slog.w(TAG, "gesture handling failed: " + t);
+                } catch (Throwable ignored) {
                 }
             } else if ("dispatchKeyEvent".equals(method.getName()) && args != null
                     && args.length == 1 && args[0] instanceof KeyEvent) {
@@ -80,8 +76,7 @@ final class ShaderFxGestures implements Application.ActivityLifecycleCallbacks {
                 // BlueStacks can't easily do a 3- or 4-finger tap).
                 try {
                     if (onKey((KeyEvent) args[0])) return true;
-                } catch (Throwable t) {
-                    Slog.w(TAG, "key handling failed: " + t);
+                } catch (Throwable ignored) {
                 }
             }
             try {
@@ -166,9 +161,7 @@ final class ShaderFxGestures implements Application.ActivityLifecycleCallbacks {
             String args = intent.getStringExtra("unity");
             if (args != null && args.contains("-force-gles")) return;
             intent.putExtra("unity", (args == null || args.isEmpty() ? "" : args + " ") + "-force-gles");
-            android.util.Log.i("ShaderFx", "Unity launch options: " + intent.getStringExtra("unity"));
-        } catch (Throwable t) {
-            Slog.w(TAG, "could not set Unity launch options: " + t);
+        } catch (Throwable ignored) {
         }
     }
 

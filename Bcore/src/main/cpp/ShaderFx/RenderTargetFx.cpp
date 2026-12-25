@@ -28,7 +28,6 @@ std::set<GLuint> gScreenColorTextures;
 std::set<GLuint> gMsaaFbos;
 bool gMsaaUnsupported = false;
 bool gRtEnabled = false;  // 32-bit / MSAA render-target upgrades (hook_render_targets)
-int gLogs = 0;
 
 bool screenSized(GLsizei w, GLsizei h) {
     EGLint winW = 0, winH = 0;
@@ -46,15 +45,14 @@ bool active() {
     return gRtEnabled && !renderHooksBusy() && isUnityThread();
 }
 
-bool want32Bit() { return config().colorDepth >= 24; }
+bool want32Bit() { return config().enabled && config().colorDepth >= 24; }  // effects off: the game's own picture
 
 int wantedSamples() {
-    int s = config().msaa;
+    int s = config().enabled ? config().msaa.load() : 0;
     if (s <= 1 || gMsaaUnsupported) return 0;
     if (!pFramebufferTexture2DMultisample || !pRenderbufferStorageMultisample) {
         const char *ext = reinterpret_cast<const char *>(glGetString(GL_EXTENSIONS));
         if (!ext || !strstr(ext, "GL_EXT_multisampled_render_to_texture")) {
-            LOGW("EXT_multisampled_render_to_texture unavailable, no MSAA on the scene");
             gMsaaUnsupported = true;
             return 0;
         }
@@ -68,7 +66,6 @@ int wantedSamples() {
         }
         GLint maxSamples = 0;
         glGetIntegerv(GL_MAX_SAMPLES_EXT, &maxSamples);
-        LOGI("scene MSAA available, max %d samples", maxSamples);
     }
     GLint maxSamples = 4;
     glGetIntegerv(GL_MAX_SAMPLES_EXT, &maxSamples);
@@ -86,11 +83,9 @@ std::atomic<unsigned> gStorageGeneration{1};
 
 void my_glTexStorage2D(GLenum target, GLsizei levels, GLenum internal, GLsizei w, GLsizei h) {
     gStorageGeneration++;
-    freezeNewTexture();
     if (target == GL_TEXTURE_2D && active() && screenSized(w, h)) {
         if (internal == GL_RGB565 && want32Bit()) {
             internal = GL_RGB8;
-            if (gLogs++ < 8) LOGI("scene target %dx%d: RGB565 -> RGB8 (TexStorage)", w, h);
         }
         if (internal == GL_RGB8 || internal == GL_RGBA8 || internal == GL_RGB565 ||
             internal == GL_RGB10_A2 || internal == GL_R11F_G11F_B10F || internal == GL_RGBA16F) {
@@ -102,20 +97,19 @@ void my_glTexStorage2D(GLenum target, GLsizei levels, GLenum internal, GLsizei w
         texReplaceTexStorage2D(target, levels, internal, w, h, nullptr)) {
         return;  // storage deferred until the texture's data arrives (TextureReplace.cpp)
     }
+    dietStorage(target, levels, internal, w, h);
     orig_glTexStorage2D(target, levels, internal, w, h);
 }
 
 void my_glTexImage2D(GLenum target, GLint level, GLint internal, GLsizei w, GLsizei h, GLint border,
                      GLenum format, GLenum type, const void *data) {
     gStorageGeneration++;
-    if (level == 0) freezeNewTexture();
     if (target == GL_TEXTURE_2D && level == 0 && data == nullptr && active() && screenSized(w, h)) {
         bool is565 = internal == GL_RGB565 || (format == GL_RGB && type == GL_UNSIGNED_SHORT_5_6_5);
         if (is565 && want32Bit()) {
             internal = GL_RGB8;
             format = GL_RGB;
             type = GL_UNSIGNED_BYTE;
-            if (gLogs++ < 8) LOGI("scene target %dx%d: RGB565 -> RGB8 (TexImage)", w, h);
         }
         if (format == GL_RGB || format == GL_RGBA) {
             std::lock_guard<std::mutex> g(gLock);
@@ -149,7 +143,6 @@ void my_glRenderbufferStorageMultisample(GLenum target, GLsizei samples, GLenum 
 void my_glRenderbufferStorage(GLenum target, GLenum internal, GLsizei w, GLsizei h) {
     if (internal == GL_RGB565 && want32Bit() && active() && screenSized(w, h)) {
         internal = GL_RGB8;
-        if (gLogs++ < 8) LOGI("scene renderbuffer %dx%d: RGB565 -> RGB8", w, h);
     }
     gTargetGeneration++;
     orig_glRenderbufferStorage(target, internal, w, h);
@@ -211,8 +204,6 @@ void revertFramebuffer(GLenum target, const char *why) {
     }
     multisampleDepth(target, 0);
     while (glGetError() != GL_NO_ERROR) {}
-    LOGW("scene MSAA on fbo %u reverted to single-sample (%s), status now 0x%x", fbo, why,
-         glCheckFramebufferStatus(target));
     std::lock_guard<std::mutex> g(gLock);
     gMsaaFbos.erase(fbo);
     if (colorName) gNoMsaaTextures.insert((GLuint) colorName);
@@ -254,7 +245,6 @@ void my_glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarge
         {
             std::lock_guard<std::mutex> g(gLock);
             if (gMsaaFbos.insert(fbo).second) {
-                LOGI("scene MSAA x%d enabled on fbo %u (texture %u)", samples, fbo, texture);
             }
         }
         verifyOrRevert(target, "colour attach");
@@ -262,7 +252,6 @@ void my_glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarge
     }
     if (msaaFbo && samples > 1 && isDepthOrStencil(attachment)) {
         pFramebufferTexture2DMultisample(target, attachment, textarget, texture, level, samples);
-        LOGI("scene MSAA: depth texture %u attached multisampled on fbo %u", texture, fbo);
         verifyOrRevert(target, "depth texture attach");
         return;
     }
@@ -334,7 +323,7 @@ void *rtOrigTexImage2D() { return (void *) orig_glTexImage2D; }
 void installRenderTargetHooks() {
     gRtEnabled = config().hookRenderTargets && (config().colorDepth >= 24 || config().msaa > 1);
     bool textures = config().textureReplace.load();
-    if (!gRtEnabled && !textures) return;
+    if (!gRtEnabled && !textures && !lowMemoryDevice()) return;
     int spare = 0;
     // Texture uploads go through these two hooks for texture replacement as well.
     hookAll("glTexStorage2D", (void *) my_glTexStorage2D, (void **) &orig_glTexStorage2D, spare);

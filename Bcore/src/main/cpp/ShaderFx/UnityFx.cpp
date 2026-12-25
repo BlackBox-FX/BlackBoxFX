@@ -44,7 +44,7 @@ float (*orig_get_time)() = nullptr;
 
 std::atomic<int> gAppliedGeneration{-1};
 std::atomic<double> gNextApply{0};
-std::atomic<bool> gLoggedFirstApply{false};
+std::atomic<bool> gApplied{false};
 thread_local bool tApplying = false;
 
 template<typename S>
@@ -55,16 +55,17 @@ void resolve(ResolveIcall resolveIcall, S &setting) {
     std::string prop = base.substr(sep + 2);
     setting.get = reinterpret_cast<decltype(setting.get)>(resolveIcall((cls + "get_" + prop).c_str()));
     setting.set = reinterpret_cast<decltype(setting.set)>(resolveIcall((cls + "set_" + prop).c_str()));
-    LOGI("unity %s: get=%p set=%p", setting.name, (void *) setting.get, (void *) setting.set);
 }
 
 void *followThunks(void *p) {
+#if defined(__aarch64__)  // these are 64-bit instructions; 32-bit jumps are left unhooked (see hookFunction)
     for (int i = 0; p && i < 4; i++) {
         uint32_t insn = *reinterpret_cast<const uint32_t *>(p);
         if ((insn & 0xFC000000u) != 0x14000000u) break;
         int64_t offset = (int64_t) ((int32_t) (insn << 6) >> 6) * 4;
         p = reinterpret_cast<char *>(p) + offset;
     }
+#endif
     return p;
 }
 
@@ -77,13 +78,21 @@ void my_setTargetFps(int v) {
     orig_setTargetFps(wanted > 0 ? wanted : v);
 }
 
+// What the game itself asked for: with the effects switched off that's what it gets.
+std::atomic<int> gGameLights{-1};
+std::atomic<float> gGameShadows{-1};
+int wantedLights() { return config().enabled ? config().pixelLights.load() : -1; }
+float wantedShadows() { return config().enabled ? config().shadowDistance.load() : -1.0f; }
+
 void my_setPixelLights(int v) {
-    int wanted = config().pixelLights;
+    gGameLights = v;
+    int wanted = wantedLights();
     orig_setPixelLights(wanted >= 0 ? wanted : v);
 }
 
 void my_setShadowDistance(float v) {
-    float wanted = config().shadowDistance;
+    gGameShadows = v;
+    float wanted = wantedShadows();
     orig_setShadowDistance(wanted > 0 ? wanted : v);
 }
 
@@ -98,7 +107,6 @@ void applyInt(IntSetting &s, int wanted, bool enabled, bool force) {
     int current = s.get ? s.get() : INT_MIN;
     if (current != wanted) {
         s.set(wanted);
-        LOGI("unity %s: %d -> %d", s.name, current, wanted);
     }
 }
 
@@ -108,22 +116,26 @@ void applyFloat(FloatSetting &s, float wanted, bool enabled, bool force) {
     float current = s.get ? s.get() : NAN;
     if (std::isnan(current) || std::fabs(current - wanted) > 0.001f) {
         s.set(wanted);
-        if (s.get) LOGI("unity %s: %.2f -> %.2f", s.name, current, wanted);
-        else LOGI("unity %s set to %.2f", s.name, wanted);
     }
 }
 
 void applySettings(bool configChanged) {
     Config &c = config();
     applyInt(gTargetFps, effectiveFps(), effectiveFps() > 0, configChanged);
-    applyFloat(gShadowDistance, c.shadowDistance, c.shadowDistance > 0, configChanged);
-    applyInt(gShadowResolution, c.shadowResolution, c.shadowResolution >= 0, configChanged);
-    applyInt(gShadowCascades, c.shadowCascades, c.shadowCascades > 0, configChanged);
-    applyFloat(gLodBias, c.lodBias, c.lodBias > 0, configChanged);
-    applyInt(gPixelLights, c.pixelLights, c.pixelLights >= 0, configChanged);
+    // The setters are hooked: "set" here goes through the hook, so remember the game's own values around it.
+    const int lights = gGameLights < 0 && gPixelLights.get ? gPixelLights.get() : gGameLights.load();
+    const float shadows = gGameShadows;
+    const bool on = c.enabled;
+    applyFloat(gShadowDistance, on ? c.shadowDistance.load() : shadows, on ? c.shadowDistance > 0 : shadows > 0, configChanged);
+    gGameShadows = shadows;
+    applyInt(gShadowResolution, c.shadowResolution, on && c.shadowResolution >= 0, configChanged);
+    applyInt(gShadowCascades, c.shadowCascades, on && c.shadowCascades > 0, configChanged);
+    applyFloat(gLodBias, c.lodBias, on && c.lodBias > 0, configChanged);
+    applyInt(gPixelLights, on ? c.pixelLights.load() : lights, on ? c.pixelLights >= 0 : lights >= 0, configChanged);
+    gGameLights = lights;
     applyInt(gTextureLimit, c.textureLimit, c.textureLimit >= 0, configChanged);
     applyInt(gAniso, 2 , c.anisotropy > 1, configChanged);
-    applyInt(gAntiAliasing, c.msaa, c.msaa == 2 || c.msaa == 4 || c.msaa == 8, configChanged);
+    applyInt(gAntiAliasing, c.msaa, on && (c.msaa == 2 || c.msaa == 4 || c.msaa == 8), configChanged);
 }
 
 void maybeApply() {
@@ -138,7 +150,7 @@ void maybeApply() {
     gAppliedGeneration = generation;
     gNextApply = now + 3.0;
     applySettings(configChanged);
-    if (!gLoggedFirstApply.exchange(true)) LOGI("unity settings applied on the main thread");
+    gApplied = true;
     tApplying = false;
 }
 
@@ -164,7 +176,6 @@ void *waitForIl2cpp(void *) {
         if (!handle) usleep(250 * 1000);
     }
     if (!handle) {
-        LOGW("libil2cpp.so not found, Unity settings unavailable");
         return nullptr;
     }
     auto resolveIcall = reinterpret_cast<ResolveIcall>(xdl_sym(handle, "il2cpp_resolve_icall", nullptr));
@@ -172,7 +183,6 @@ void *waitForIl2cpp(void *) {
         resolveIcall = reinterpret_cast<ResolveIcall>(xdl_dsym(handle, "il2cpp_resolve_icall", nullptr));
     }
     if (!resolveIcall) {
-        LOGW("il2cpp_resolve_icall not exported, Unity settings unavailable");
         return nullptr;
     }
     void *probe = nullptr;
@@ -211,12 +221,11 @@ void *waitForIl2cpp(void *) {
 }
 
 bool unityScriptsRunning() {
-    return gLoggedFirstApply.load();
+    return gApplied.load();
 }
 
 void startUnityTweaks() {
     if (!config().unityTweaks) {
-        LOGI("Unity engine tweaks disabled in config (no engine hooks installed)");
         return;
     }
     pthread_t thread;

@@ -81,8 +81,7 @@ final class ShaderFxHdPack {
             i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
             activity.startActivity(i);
             return true;
-        } catch (Throwable t) {
-            android.util.Log.w("ShaderFx", "restart request failed: " + t);
+        } catch (Throwable ignored) {
             return false;
         }
     }

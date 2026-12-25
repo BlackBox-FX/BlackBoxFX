@@ -9,21 +9,29 @@
 // and lets the game apply them itself (CGame.setDrawDistance), from the game's main thread
 // (CController.Update, a large method that is safe to hook). Only that one method is hooked.
 //
-// world_dump.txt (written once) maps the classes involved for diagnosis.
 // Config: world_tweaks (on/off), world_mob_draw, world_player_draw, world_draw_mult, world_max_distance.
 
 #include "Common.h"
 
+#include <link.h>
+#include <thread>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <pthread.h>
+#include <sched.h>
 #include <unistd.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
 
 #include <algorithm>
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -73,7 +81,6 @@ struct Api {
     int32_t (*class_value_size)(void *, uint32_t *) = nullptr;
 };
 Api gA;
-constexpr uint32_t kMethodStatic = 0x10;
 constexpr int kFieldStatic = 0x10;
 constexpr int kFieldLiteral = 0x40;
 
@@ -138,34 +145,6 @@ std::string className(void *k) {
     return (ns && *ns) ? std::string(ns) + "." + n : n;
 }
 
-void describe(void *k, std::string &out) {
-    out += "class " + className(k);
-    if (void *p = gA.class_get_parent(k)) out += " : " + className(p);
-    out += "\n";
-    void *it = nullptr;
-    while (void *f = gA.class_get_fields(k, &it)) {
-        int fl = gA.field_get_flags(f);
-        char buf[48];
-        if (fl & kFieldLiteral) snprintf(buf, sizeof(buf), "  const        ");
-        else if (fl & kFieldStatic) snprintf(buf, sizeof(buf), "  static       ");
-        else snprintf(buf, sizeof(buf), "  field 0x%04zx ", gA.field_get_offset(f));
-        out += buf + typeName(gA.field_get_type(f)) + " " + gA.field_get_name(f) + "\n";
-    }
-    it = nullptr;
-    while (const void *m = gA.class_get_methods(k, &it)) {
-        uint32_t ifl = 0;
-        bool st = gA.method_get_flags(m, &ifl) & kMethodStatic;
-        out += std::string("  method ") + (st ? "static " : "") + typeName(gA.method_get_return_type(m)) + " " +
-               gA.method_get_name(m) + "(";
-        for (uint32_t i = 0, n = gA.method_get_param_count(m); i < n; i++) {
-            if (i) out += ", ";
-            out += typeName(gA.method_get_param(m, i));
-        }
-        out += ")\n";
-    }
-    out += "\n";
-}
-
 const void *gGame = nullptr;  // Assembly-CSharp image
 
 void *findClass(const char *name) {
@@ -196,98 +175,6 @@ void *findField(void *k, const char *name) {
         }
     }
     return nullptr;
-}
-
-// Diagnostic, on request: Download/ShaderFx/world_dump_query.txt holds keywords (one per line); every
-// game class whose name, or one of whose field / method names, contains a keyword is described in
-// world_query_dump.txt. Read only. Used to map the game's classes for new features.
-void writeQueryDump() {
-    std::string q;
-    if (!readFile(path("world_dump_query.txt"), q)) return;
-    std::vector<std::string> keys;
-    size_t pos = 0;
-    while (pos < q.size()) {
-        size_t e = q.find('\n', pos);
-        std::string k = q.substr(pos, e == std::string::npos ? std::string::npos : e - pos);
-        while (!k.empty() && (k.back() == '\r' || k.back() == ' ')) k.pop_back();
-        for (char &ch : k) ch = (char) tolower((unsigned char) ch);
-        if (!k.empty()) keys.push_back(k);
-        if (e == std::string::npos) break;
-        pos = e + 1;
-    }
-    auto hit = [&](const std::string &s) {
-        std::string l = s;
-        for (char &ch : l) ch = (char) tolower((unsigned char) ch);
-        for (const std::string &k : keys)
-            if (l.find(k) != std::string::npos) return true;
-        return false;
-    };
-    std::string out = "# ShaderFx class query\n\n";
-    size_t n = gA.image_get_class_count(gGame);
-    for (size_t i = 0; i < n; i++) {
-        void *k = gA.image_get_class(gGame, i);
-        if (!k) continue;
-        bool want = hit(gA.class_get_name(k));
-        void *it = nullptr;
-        while (!want && (it || true)) {
-            void *f = gA.class_get_fields(k, &it);
-            if (!f) break;
-            want = hit(gA.field_get_name(f));
-        }
-        it = nullptr;
-        while (!want) {
-            const void *m = gA.class_get_methods(k, &it);
-            if (!m) break;
-            want = hit(gA.method_get_name(m));
-        }
-        if (want) describe(k, out);
-    }
-    writeFile(path("world_query_dump.txt"), out);
-    LOGI("world: class query written to Download/ShaderFx/world_query_dump.txt (%zu bytes)", out.size());
-}
-
-// Diagnostic map of the classes involved + every static field anywhere that holds one of them.
-void writeDump() {
-    writeQueryDump();
-    if (!config().debugFiles || mtimeOf(path("world_dump.txt")) >= 0) return;
-    static const char *kClasses[] = {"GameQuality", "GameSettings", "CGame", "CController", "CRendererQuadTreeNode",
-                                     "CQuadTreeNode", "CQuadTreeObject", "CompanionDrawDistanceComponent",
-                                     "CBasicNPC", "CBasicPC",
-                                     "AtmosphericManager"};
-    std::string out = "# ShaderFx world map (WorldFx)\n\n";
-    for (const char *c : kClasses) {
-        if (void *k = findClass(c)) describe(k, out);
-        else out += std::string("# ") + c + " not found\n\n";
-    }
-    out += "# static fields holding GameQuality / GameSettings / CGame / CController\n";
-    size_t n = gA.image_get_class_count(gGame);
-    for (size_t i = 0; i < n; i++) {
-        void *k = gA.image_get_class(gGame, i);
-        if (!k) continue;
-        void *it = nullptr;
-        while (void *f = gA.field_get_name ? gA.class_get_fields(k, &it) : nullptr) {
-            if (!(gA.field_get_flags(f) & kFieldStatic) || (gA.field_get_flags(f) & kFieldLiteral)) continue;
-            std::string t = typeName(gA.field_get_type(f));
-            if (t == "GameQuality" || t == "GameSettings" || t == "CGame" || t == "CController")
-                out += "  " + className(k) + "." + gA.field_get_name(f) + " : " + t + "\n";
-        }
-    }
-    out += "\n# methods anywhere mentioning draw/detail distance or mob draw count\n";
-    for (size_t i = 0; i < n; i++) {
-        void *k = gA.image_get_class(gGame, i);
-        if (!k) continue;
-        void *it = nullptr;
-        while (const void *m = gA.class_get_methods(k, &it)) {
-            std::string mn = gA.method_get_name(m), lm = mn;
-            for (char &ch : lm) ch = (char) tolower((unsigned char) ch);
-            if (lm.find("drawdistance") != std::string::npos || lm.find("detaildistance") != std::string::npos ||
-                lm.find("mobdraw") != std::string::npos || lm.find("farclip") != std::string::npos ||
-                lm.find("nearbypc") != std::string::npos || lm.find("rendercount") != std::string::npos)
-                out += "  " + className(k) + "." + mn + "(" + std::to_string(gA.method_get_param_count(m)) + ")\n";
-        }
-    }
-    writeFile(path("world_dump.txt"), out);
-    LOGI("world: class map written to Download/ShaderFx/world_dump.txt");
 }
 
 // ---- applying the limits (on the game's main thread, from CController.Update) ---------------
@@ -326,6 +213,16 @@ void *staticObj(void *f) {
 template<typename T>
 T &at(void *o, size_t off) { return *reinterpret_cast<T *>(reinterpret_cast<uint8_t *>(o) + off); }
 
+// Where the script runtime keeps things; every object starts with two pointers. 64-bit / 32-bit game:
+constexpr size_t AT(size_t in32, size_t in64) { return sizeof(void *) == 8 ? in64 : in32; }  // a place in the 32-bit / 64-bit game
+constexpr size_t kObjFirst = 2 * sizeof(void *);     // 0x10 / 0x08: first field (List items, Object.m_CachedPtr, string length)
+constexpr size_t kListSize = 3 * sizeof(void *);     // 0x18 / 0x0c
+constexpr size_t kArrLength = 3 * sizeof(void *);    // 0x18 / 0x0c
+constexpr size_t kArrData = 4 * sizeof(void *);      // 0x20 / 0x10
+constexpr size_t kStrLength = kObjFirst, kStrChars = kObjFirst + 4;  // 0x10, 0x14 / 0x08, 0x0c
+struct DictEntry { int32_t hash, next, key; void *value; };          // Dictionary<int, reference>: 24 / 16 bytes
+static_assert(sizeof(void *) != 8 || (kArrData == 0x20 && kStrChars == 0x14 && sizeof(DictEntry) == 24), "layout");
+
 bool resolve() {
     if (gResolved || gResolveFailed) return gResolved;
     gKQ = findClass("GameQuality");
@@ -347,13 +244,8 @@ bool resolve() {
     if (void *f = staticField(gKS, "DRAWDISTANCE_MAX")) gA.field_static_get_value(f, &gMaxDraw);
     gMaxDetail = gMaxDraw;
     if (!(gMaxDraw > 0)) gMaxDraw = gMaxDetail = 1.0f;
-    LOGI("world: setup quality %d/%d settings %d (draw %zx detail %zx impostors %zx/%zx, max %.2f) game %d "
-         "(pcs %zx dist %zx/%zx setDrawDistance %d refresh %d)",
-         !!fQMob, !!fQMult, !!fSInst, oSDraw, oSDetail, oSPlayerImp, oSGraphicImp, gMaxDraw, !!fGInst, oGMaxPCs,
-         oGMobDist, oGPlayerDist, !!mSetDrawDistance, !!mChangedMobs);
     if (!fQMob || !fSInst || !fGInst || !oSDraw || !field_static_set_value) {
         gResolveFailed = true;
-        LOGW("world: game layout not as expected - draw limits left alone");
         return false;
     }
     gResolved = true;
@@ -409,12 +301,9 @@ void applyTerrain() {
             mGetFar = findMethod(kCam, "get_farClipPlane", 0);
             mSetFar = findMethod(kCam, "set_farClipPlane", 1);
         }
-        LOGI("world: terrain setup atmo %d draw %zx UpdateDistances %d camera far get/set %d/%d", !!gKAtmo, oAtmoDraw,
-             !!mUpdateDistances, !!mGetFar, !!mSetFar);
     }
     void *a = staticObj(fAtmoInst);
     if (!a || !oAtmoDraw) return;
-    float cur = at<float>(a, oAtmoDraw);
     void *cam = oAtmoCam ? at<void *>(a, oAtmoCam) : nullptr;
     float farBefore = cameraFar(cam);
     // the camera's far plane is what actually cuts the scenery off; the range fields are held per frame
@@ -431,7 +320,6 @@ void applyTerrain() {
         void *args[3] = {&setting, &setting, &force};
         void *exc = nullptr;
         gA.runtime_invoke(mUpdateDistances, a, args, &exc);
-        if (exc) LOGW("world: UpdateDistances threw an exception");
     }
     // then the far plane itself, exactly where we want it
     if (mSetFar && cameraFar(cam) < want - 1.0f) {
@@ -440,15 +328,9 @@ void applyTerrain() {
         void *exc = nullptr;
         gA.runtime_invoke(mSetFar, cam, fargs, &exc);
     }
-    static int logs = 0;
-    if (logs++ < 40)
-        LOGI("world: scenery distance %.0f -> %.0f m (camera far plane %.0f -> %.0f m)", cur, at<float>(a, oAtmoDraw),
-             farBefore, cameraFar(cam));
 }
 
-// The scenery range is recomputed by the game; keep it at world_terrain_distance every frame and
-// count how often that was needed (world_status.txt: scenery_resets_per_10s).
-std::atomic<int> gSceneryResets{0};
+// The scenery range is recomputed by the game; keep it at world_terrain_distance every frame.
 // Camera zoom-out: CGame.m_currentZoom is capped at the compiled-in CGame.DEFAULT_MAX_ZOOM. When you are
 // zoomed all the way out (at the cap), push it to cap x world_zoom_out; zooming in works as normal.
 void holdZoom() {
@@ -457,18 +339,15 @@ void holdZoom() {
     if (zoomOff == (size_t) -1) {
         zoomOff = instOff(gKG, "m_currentZoom");
         if (void *f = gKG ? findField(gKG, "DEFAULT_MAX_ZOOM") : nullptr) gA.field_static_get_value(f, &maxZoom);
-        LOGI("world: camera zoom field %zx, game max %.2f", zoomOff, maxZoom);
     }
     float mult = config().worldZoomOut.load();
     void *g = staticObj(fGInst);
     if (!g || !zoomOff || !(maxZoom > 0) || mult <= 1.001f) return;
     float &cur = at<float>(g, zoomOff), want = maxZoom * mult;
     static float prev = 0;
-    static int logs = 0;
     // only when you arrive at the game's limit zooming OUT (coming from below it). Zooming in from our
     // farther zoom lands on the limit from above: leave it there, so the next step goes in as normal.
     if (cur >= maxZoom - 0.01f && cur < want - 0.01f && prev < maxZoom - 0.01f) {
-        if (logs++ < 4) LOGI("world: camera zoom %.2f at the game's max -> %.2f", cur, want);
         cur = want;
     }
     prev = cur;
@@ -479,7 +358,7 @@ void holdScenery() {
     float want = config().worldTerrainDistance.load();
     void *a = staticObj(fAtmoInst);
     if (!a || want <= 0) return;
-    if (at<float>(a, oAtmoDraw) < want) { at<float>(a, oAtmoDraw) = want; gSceneryResets++; }
+    if (at<float>(a, oAtmoDraw) < want) at<float>(a, oAtmoDraw) = want;
     if (oAtmoBuild && at<float>(a, oAtmoBuild) < want) at<float>(a, oAtmoBuild) = want;
     if (oAtmoDetail && at<float>(a, oAtmoDetail) < want) at<float>(a, oAtmoDetail) = want;
 }
@@ -498,8 +377,6 @@ void my_RegionSetup(void *region, float setting, const void *method) {
     if (!region || !oRegionFar || !config().worldTweaks || want <= 0) return;
     float &farClip = at<float>(region, oRegionFar);
     if (!(farClip < want)) return;
-    static int logs = 0;
-    if (logs++ < 20) LOGI("world: area range %.0f -> %.0f m at its source", farClip, want);
     farClip = want;
 }
 
@@ -518,41 +395,9 @@ void hookSceneryRange() {
         return m ? *reinterpret_cast<void *const *>(m) : nullptr;
     };
     void *setup = codeOf(region, "SetupValuesForScene", 1), *update = codeOf(atmo, "Update", 0);
-    bool a = setup && oRegionFar && hookFunction(setup, (void *) my_RegionSetup, (void **) &orig_RegionSetup,
+    if (setup && oRegionFar) hookFunction(setup, (void *) my_RegionSetup, (void **) &orig_RegionSetup,
                                                  "AtmosphericRegion.SetupValuesForScene");
-    bool b = update && hookFunction(update, (void *) my_AtmoUpdate, (void **) &orig_AtmoUpdate, "AtmosphericManager.Update");
-    LOGI("world: scenery range at its source %s (field %zx), range cap %s", a ? "ok" : "FAILED", oRegionFar, b ? "ok" : "FAILED");
-}
-
-// Every float / int field of the AtmosphericManager instance (terrain range, fog), for tuning.
-std::string atmosphereStatus() {
-    static void *kA = nullptr, *fInst = nullptr;
-    static bool looked = false;
-    if (!looked) {
-        looked = true;
-        kA = findClass("AtmosphericManager");
-        fInst = staticField(kA, "s_instance");
-    }
-    std::string out = "# AtmosphericManager\n";
-    if (!kA) return out + "not found\n";
-    void *inst = staticObj(fInst);
-    void *it = nullptr;
-    while (void *f = gA.class_get_fields(kA, &it)) {
-        int fl = gA.field_get_flags(f);
-        std::string t = typeName(gA.field_get_type(f));
-        if (t != "System.Single" && t != "System.Int32") continue;
-        char buf[160];
-        if (fl & (kFieldStatic | kFieldLiteral)) {
-            if (t == "System.Single") { float v = 0; gA.field_static_get_value(f, &v); snprintf(buf, sizeof(buf), "%s %.2f (static)\n", gA.field_get_name(f), v); }
-            else { int32_t v = 0; gA.field_static_get_value(f, &v); snprintf(buf, sizeof(buf), "%s %d (static)\n", gA.field_get_name(f), v); }
-        } else if (inst) {
-            size_t o = gA.field_get_offset(f);
-            if (t == "System.Single") snprintf(buf, sizeof(buf), "%s %.2f\n", gA.field_get_name(f), at<float>(inst, o));
-            else snprintf(buf, sizeof(buf), "%s %d\n", gA.field_get_name(f), at<int32_t>(inst, o));
-        } else continue;
-        out += buf;
-    }
-    return out;
+    if (update) hookFunction(update, (void *) my_AtmoUpdate, (void **) &orig_AtmoUpdate, "AtmosphericManager.Update");
 }
 
 // ---- entity show / delete ranges + what the client actually knows -----------------------------
@@ -567,53 +412,26 @@ size_t oRange[6] = {0, 0, 0, 0, 0, 0};
 float gRangeOrig[6] = {-1, -1, -1, -1, -1, -1};
 bool gRangeLooked = false;
 void *gRangeGame = nullptr;
-size_t oBasicMobs = 0, oTheMobs = 0, oBasicPCs = 0, oOtherPlayers = 0, oPlayerPos = 0, oNpcPos = 0, oPcPos = 0;
-std::string gNpcPosName, gPcPosName;
 
 // The position field of an entity class: a Vector3 whose name mentions "pos" (else the first Vector3).
-size_t positionField(void *k, std::string &name) {
-    size_t first = 0;
-    for (void *c = k; c; c = gA.class_get_parent(c)) {
-        void *it = nullptr;
-        while (void *f = gA.class_get_fields(c, &it)) {
-            if (gA.field_get_flags(f) & kFieldStatic) continue;
-            if (typeName(gA.field_get_type(f)) != "UnityEngine.Vector3") continue;
-            std::string n = gA.field_get_name(f), l = n;
-            for (char &ch : l) ch = (char) tolower((unsigned char) ch);
-            if (l.find("pos") != std::string::npos) { name = n; return gA.field_get_offset(f); }
-            if (!first) { first = gA.field_get_offset(f); name = n; }
-        }
-    }
-    return first;
-}
-
-int listCount(void *list) { return list ? at<int32_t>(list, 0x18) : 0; }
+int listCount(void *list) { return list ? at<int32_t>(list, kListSize) : 0; }
 void *listItem(void *list, int i) {
-    void *arr = list ? at<void *>(list, 0x10) : nullptr;
-    return arr ? at<void *>(arr, 0x20 + (size_t) i * 8) : nullptr;
+    void *arr = list ? at<void *>(list, kObjFirst) : nullptr;
+    return arr ? at<void *>(arr, kArrData + (size_t) i * sizeof(void *)) : nullptr;
 }
 
 void lookRanges() {
     if (gRangeLooked) return;
     gRangeLooked = true;
     for (int i = 0; i < 6; i++) oRange[i] = instOff(gKG, kRangeNames[i]);
-    oBasicMobs = instOff(gKG, "m_basicMobs");
-    oTheMobs = instOff(gKG, "m_theMobs");
-    oBasicPCs = instOff(gKG, "m_basicPCs");
-    oOtherPlayers = instOff(gKG, "m_otherPlayers");
-    oPlayerPos = instOff(gKG, "m_lastPlayerPos");
-    if (void *k = findClass("CBasicNPC")) oNpcPos = positionField(k, gNpcPosName);
-    if (void *k = findClass("CBasicPC")) oPcPos = positionField(k, gPcPosName);
 }
 
 // Show / keep characters out to world_entity_distance (deletion a bit further, so they don't flicker).
 void applyRanges(void *g, float want) {
     lookRanges();
-    if (g != gRangeGame) {  // a new CGame: remember the game's own values for the report
+    if (g != gRangeGame) {  // a new CGame: remember the game's own values
         gRangeGame = g;
         for (int i = 0; i < 6; i++) gRangeOrig[i] = oRange[i] ? at<float>(g, oRange[i]) : -1;
-        LOGI("world: game ranges player %.1f..%.1f mob %.1f..%.1f deletion %.1f..%.1f", gRangeOrig[0], gRangeOrig[1],
-             gRangeOrig[2], gRangeOrig[3], gRangeOrig[4], gRangeOrig[5]);
     }
     for (int i = 0; i < 6; i++) {
         if (!oRange[i] || gRangeOrig[i] <= 0) continue;
@@ -626,62 +444,15 @@ void applyRanges(void *g, float want) {
     }
 }
 
-void distances(void *list, size_t posOff, const float *me, int &n, float &far, float &avg) {
-    n = listCount(list);
-    far = 0;
-    avg = 0;
-    if (!posOff || !me) return;
-    int counted = 0;
-    for (int i = 0; i < n && i < 2000; i++) {
-        void *e = listItem(list, i);
-        if (!e) continue;
-        const float *p = &at<float>(e, posOff);
-        float dx = p[0] - me[0], dz = p[2] - me[2];
-        float d = sqrtf(dx * dx + dz * dz);
-        if (d > 5000) continue;  // not placed yet
-        far = std::max(far, d);
-        avg += d;
-        counted++;
-    }
-    if (counted) avg /= counted;
-}
-
-std::string entityStatus(void *g) {
-    if (!g || !gRangeLooked) return "";
-    const float *me = oPlayerPos ? &at<float>(g, oPlayerPos) : nullptr;
-    int nb = 0, np = 0;
-    float fb = 0, ab = 0, fp = 0, ap = 0;
-    distances(oBasicMobs ? at<void *>(g, oBasicMobs) : nullptr, oNpcPos, me, nb, fb, ab);
-    distances(oBasicPCs ? at<void *>(g, oBasicPCs) : nullptr, oPcPos, me, np, fp, ap);
-    char buf[700];
-    snprintf(buf, sizeof(buf),
-             "# entities (known = sent by the server, built = 3D characters on screen)\n"
-             "npcs_known %d  farthest %.0f m  average %.0f m  (position field %s)\n"
-             "npcs_built %d\n"
-             "players_known %d  farthest %.0f m  average %.0f m  (position field %s)\n"
-             "players_built %d\n"
-             "game_ranges player %.1f..%.1f  mob %.1f..%.1f  deletion %.1f..%.1f\n"
-             "ranges_now player %.1f..%.1f  mob %.1f..%.1f  deletion %.1f..%.1f\n",
-             nb, fb, ab, gNpcPosName.c_str(), listCount(oTheMobs ? at<void *>(g, oTheMobs) : nullptr), np, fp, ap,
-             gPcPosName.c_str(), listCount(oOtherPlayers ? at<void *>(g, oOtherPlayers) : nullptr), gRangeOrig[0],
-             gRangeOrig[1], gRangeOrig[2], gRangeOrig[3], gRangeOrig[4], gRangeOrig[5],
-             oRange[0] ? at<float>(g, oRange[0]) : -1.f, oRange[1] ? at<float>(g, oRange[1]) : -1.f,
-             oRange[2] ? at<float>(g, oRange[2]) : -1.f, oRange[3] ? at<float>(g, oRange[3]) : -1.f,
-             oRange[4] ? at<float>(g, oRange[4]) : -1.f, oRange[5] ? at<float>(g, oRange[5]) : -1.f);
-    return buf;
-}
-
 void applyOnMainThread() {
     if (!config().worldTweaks || !resolve()) return;
     int32_t mobs = config().worldMobDraw.load(), players = config().worldPlayerDraw.load();
     float mult = config().worldDrawMult.load();
     bool changed = false;
-    static int logs = 0;
     int32_t qm = 0;
     gA.field_static_get_value(fQMob, &qm);
     if (qm != mobs) {
         field_static_set_value(fQMob, &mobs);
-        if (logs < 6) LOGI("world: creatures drawn at once %d -> %d", qm, mobs);
         changed = true;
     }
     if (fQMult) {
@@ -689,14 +460,12 @@ void applyOnMainThread() {
         gA.field_static_get_value(fQMult, &qf);
         if (qf != mult) {
             field_static_set_value(fQMult, &mult);
-            if (logs < 6) LOGI("world: draw distance multiplier x%.2f -> x%.2f", qf, mult);
             changed = true;
         }
     }
     void *s = staticObj(fSInst);
     if (s && config().worldMaxDistance) {
         if (at<float>(s, oSDraw) < gMaxDraw) {
-            if (logs < 6) LOGI("world: draw distance setting %.2f -> %.2f (max)", at<float>(s, oSDraw), gMaxDraw);
             at<float>(s, oSDraw) = gMaxDraw;
             changed = true;
         }
@@ -711,23 +480,17 @@ void applyOnMainThread() {
     void *g = staticObj(fGInst);
     if (g) {
         if (oGMaxPCs && at<int32_t>(g, oGMaxPCs) != players) {
-            if (logs < 6) LOGI("world: players drawn at once %d -> %d", at<int32_t>(g, oGMaxPCs), players);
             at<int32_t>(g, oGMaxPCs) = players;
             changed = true;
         }
         static void *appliedTo = nullptr;
         if ((changed || appliedTo != g) && s && mSetDrawDistance) {
-            float before1 = oGMobDist ? at<float>(g, oGMobDist) : 0, before2 = oGPlayerDist ? at<float>(g, oGPlayerDist) : 0;
             float d = at<float>(s, oSDraw), dd = oSDetail ? at<float>(s, oSDetail) : d;
             void *args[2] = {&d, &dd};
             void *exc = nullptr;
             gA.runtime_invoke(mSetDrawDistance, g, args, &exc);
             if (!exc && mChangedMobs) gA.runtime_invoke(mChangedMobs, g, nullptr, &exc);
             appliedTo = g;
-            if (logs < 6)
-                LOGI("world: applied (%s) - creature view distance %.0f -> %.0f m, players %.0f -> %.0f m",
-                     exc ? "the game threw an exception" : "ok", sqrtf(before1), oGMobDist ? sqrtf(at<float>(g, oGMobDist)) : 0,
-                     sqrtf(before2), oGPlayerDist ? sqrtf(at<float>(g, oGPlayerDist)) : 0);
         }
     }
     if (g && config().worldEntityDistance.load() > 0) applyRanges(g, config().worldEntityDistance.load());
@@ -738,35 +501,7 @@ void applyOnMainThread() {
         if (oGMobDist && fabsf(at<float>(g, oGMobDist) - w2) > 1.0f) { at<float>(g, oGMobDist) = w2; changed = true; }
         if (oGPlayerDist && fabsf(at<float>(g, oGPlayerDist) - w2) > 1.0f) { at<float>(g, oGPlayerDist) = w2; changed = true; }
     }
-    if (changed) logs++;
     applyTerrain();
-    static double nextStatus = 0;
-    double now = nowSec();
-    if (config().debugFiles && now >= nextStatus) {
-        nextStatus = now + 10;
-        int32_t qm2 = 0;
-        float qf2 = 0;
-        gA.field_static_get_value(fQMob, &qm2);
-        if (fQMult) gA.field_static_get_value(fQMult, &qf2);
-        char buf[600];
-        snprintf(buf, sizeof(buf),
-                 "updated %.0f\ncreatures_drawn %d\ndistance_multiplier %.2f\nsetting_draw_distance %.2f\n"
-                 "setting_detail_distance %.2f\ndrawdistance_max %.2f\nplayer_impostors %d\ngraphic_impostors %d\n"
-                 "players_drawn %d\ncreature_view_m %.0f\nplayer_view_m %.0f\n",
-                 now, qm2, qf2, s ? at<float>(s, oSDraw) : -1.f, (s && oSDetail) ? at<float>(s, oSDetail) : -1.f, gMaxDraw,
-                 (s && oSPlayerImp) ? (int) at<bool>(s, oSPlayerImp) : -1, (s && oSGraphicImp) ? (int) at<bool>(s, oSGraphicImp) : -1,
-                 (g && oGMaxPCs) ? at<int32_t>(g, oGMaxPCs) : -1, (g && oGMobDist) ? sqrtf(at<float>(g, oGMobDist)) : -1.f,
-                 (g && oGPlayerDist) ? sqrtf(at<float>(g, oGPlayerDist)) : -1.f);
-        std::string out = buf;
-        void *atm = staticObj(fAtmoInst);
-        void *cam = (atm && oAtmoCam) ? at<void *>(atm, oAtmoCam) : nullptr;
-        char extra[160];
-        snprintf(extra, sizeof(extra), "camera_far_m %.0f\nscenery_resets_per_10s %d\n", cameraFar(cam), gSceneryResets.exchange(0));
-        out += extra;
-        out += entityStatus(g);
-        out += atmosphereStatus();
-        writeFile(path("world_status.txt"), out);
-    }
 }
 
 
@@ -820,7 +555,7 @@ struct AddonApi {
     void *guiInst = nullptr;
 } gAd;
 
-bool alive(void *o) { return o && at<void *>(o, 0x10) != nullptr; }  // UnityEngine.Object.m_CachedPtr
+bool alive(void *o) { return o && at<void *>(o, kObjFirst) != nullptr; }  // UnityEngine.Object.m_CachedPtr
 
 std::map<int, std::string> gEffectTypes;  // Balance.Model.Templates.Status.EffectType value -> name
 std::map<uint64_t, std::pair<double, double>> gEffectSeen;  // effect key -> (first seen, last seen) wall time
@@ -837,12 +572,6 @@ double effectLeft(uint64_t key, double expiry, double duration) {
     auto seen = gEffectSeen.find(key);
     if (seen == gEffectSeen.end()) seen = gEffectSeen.emplace(key, std::make_pair(wall, wall)).first;
     seen->second.second = wall;
-    static int logs = 0;
-    if (logs < 12 && seen->second.first == wall) {
-        logs++;
-        LOGI("addons: effect expiry %.2f duration %.1f | realtime %.2f time %.2f network %.2f | using %d", expiry,
-             duration, gClocks[0], gClocks[1], gClocks[2], gClockPick);
-    }
     if (expiry > 0) {
         auto believable = [&](int c) {
             double left = expiry - gClocks[c];
@@ -855,7 +584,6 @@ double effectLeft(uint64_t key, double expiry, double duration) {
     }
     return duration - (wall - seen->second.first);
 }
-std::string gEffectDebug;                                  // debug_files: raw effect timing (addons_status.txt)
 
 // Balance.Model.ClassType value -> its name ("Warrior", "Mage", ...), read from the enum itself.
 std::map<int, std::string> gClassNames;
@@ -876,7 +604,6 @@ void loadClassNames() {
     }
     std::string all;
     for (auto &kv : gClassNames) all += std::to_string(kv.first) + "=" + kv.second + " ";
-    LOGI("addons: classes %s", all.c_str());
 }
 std::string classTypeName(int cls) {
     auto it = gClassNames.find(cls);
@@ -897,8 +624,8 @@ std::string utf8(const uint16_t *c, int len) {  // '|' and newlines removed
 }
 
 std::string monoString(void *s) {  // System.String -> UTF-8
-    int32_t len = s ? at<int32_t>(s, 0x10) : 0;
-    return len > 0 && len <= 200 ? utf8(&at<uint16_t>(s, 0x14), len) : std::string();
+    int32_t len = s ? at<int32_t>(s, kStrLength) : 0;
+    return len > 0 && len <= 200 ? utf8(&at<uint16_t>(s, kStrChars), len) : std::string();
 }
 
 void lookAddons() {
@@ -969,10 +696,6 @@ void lookAddons() {
                 typeName(gA.method_get_param(m, 0)) == "System.Type") { gAd.findAll = m; break; }
         }
     }
-    LOGI("addons: party select distance %d zone %zx/%zx widget %d selected %d find %d", gAd.selectDist, gAd.sZone,
-         gAd.dZone, !!gAd.pmType, !!gAd.pmSelected, !!gAd.findAll);
-    LOGI("addons: party link %zx name %zx pc effects %zx details %zx health %zx/%zx energy %zx/%zx", gAd.sLink,
-         gAd.sName, gAd.pEffects, gAd.dDetails, gAd.hHealth, gAd.hMaxHealth, gAd.hEnergy, gAd.hMaxEnergy);
     gAd.cData = instOff(kChar, "m_characterData");
     gAd.dName = instOff(kData, "m_characterName");
     gAd.cTarget = instOff(kChar, "m_characterTarget");
@@ -984,8 +707,6 @@ void lookAddons() {
     }
     if (void *kTr = findClassIn("UnityEngine.CoreModule.dll", "UnityEngine", "Transform"))
         gAd.trPos = findMethod(kTr, "get_position", 0);
-    LOGI("addons: name label model %zx label %zx/%zx transform position %d", gAd.cModel, gAd.mLabelTr, gAd.mLabelOn,
-         !!gAd.trPos);
     gAd.dHeight = instOff(kData, "m_baseHeight");
     gAd.npcBasic = instOff(kNon, "m_basicNPC");
     gAd.getPos = kChar ? findMethod(kChar, "GetPos", 0) : nullptr;
@@ -1004,7 +725,6 @@ void lookAddons() {
         gAd.unityRealtime = findMethod(kTime, "get_realtimeSinceStartup", 0);
         gAd.unityTime = findMethod(kTime, "get_time", 0);
     }
-    LOGI("addons: network clock controller %zx network %zx getServerTime %d", gAd.cController, gAd.ctrlNet, !!gAd.netTime);
     if (void *kSe = findClass("CCharacterStatusEffect")) {
         gAd.seLevel = instOff(kSe, "m_effectLevel");
         gAd.seExpiry = instOff(kSe, "m_expiryTime");
@@ -1036,9 +756,6 @@ void lookAddons() {
             }
         }
     }
-    LOGI("addons: status effects npc %zx char %zx effect %zx/%zx/%zx template name %zx icon %zx type %zx level %zx/%zx "
-         "server time %d, %zu effect types", gAd.nEffects, gAd.cEffects, gAd.seLevel, gAd.seExpiry, gAd.seTpl, gAd.tplName,
-         gAd.tplIcon, gAd.tplType, gAd.lvlAmount, gAd.lvlDuration, !!gAd.serverTime, gEffectTypes.size());
     gAd.rTarget = instOff(kRep, "m_targetID");
     gAd.rTargetMob = instOff(kRep, "m_targetIsMob");
     gAd.rDamage = instOff(kRep, "m_damage");
@@ -1056,10 +773,6 @@ void lookAddons() {
     }
     loadClassNames();
     gAd.ok = gKG && gAd.gMobs && gAd.gPcs && gAd.gCamera && gAd.nPos && gAd.pPos && gAd.viewM && gAd.projM;
-    LOGI("addons: setup %s (mobs %zx pcs %zx camera %zx npc pos %zx hp %zx/%zx pc pos %zx pct %zx name %zx | "
-         "damage report %zx/%zx/%zx | mob names %d char-for-id %d ui-open %d)", gAd.ok ? "ok" : "INCOMPLETE",
-         gAd.gMobs, gAd.gPcs, gAd.gCamera, gAd.nPos, gAd.nCurHp, gAd.nMaxHp, gAd.pPos, gAd.pPct, gAd.pName,
-         gAd.rCaster, gAd.rTarget, gAd.rDamage, !!gAd.mobName, !!gAd.charForId, !!gAd.uiOpen);
 }
 
 void *invoke(const void *m, void *obj, void **args = nullptr) {
@@ -1184,7 +897,6 @@ void hookDamage() {
         void *code = mt ? *reinterpret_cast<void *const *>(mt) : nullptr;
         if (!code || code == done) continue;
         bool ok = hookFunction(code, h.fn, h.orig, h.cls);
-        LOGI("addons: damage hook %s.TakeDamage %s", h.cls, ok ? "ok" : "FAILED");
         if (ok) done = code;
     }
 }
@@ -1227,8 +939,8 @@ struct MsgReader {
         void *data = at<void *>(buffer, gNbData);
         int bitLen = at<int32_t>(buffer, gNbBitLen), pos = at<int32_t>(buffer, gNbReadPos);
         if (!data || bitLen <= 0 || pos < 0 || pos > bitLen || pos % 8 || bitLen > (1 << 24)) return;
-        uint64_t arrLen = at<uint64_t>(data, 0x18);
-        b = reinterpret_cast<const uint8_t *>(data) + 0x20;
+        uint64_t arrLen = at<uintptr_t>(data, kArrLength);
+        b = reinterpret_cast<const uint8_t *>(data) + kArrData;
         p = (size_t) pos / 8;
         end = std::min((size_t) (bitLen + 7) / 8, (size_t) arrLen);
         ok = p < end;
@@ -1261,9 +973,6 @@ struct MobAggro {
 std::mutex gAggroLock;
 std::map<int, MobAggro> gAggro;          // monster server id -> state
 std::map<int, int> gMobLevels, gPlayerLevels;
-int gSwitches = 0, gSwitchPredicted = 0, gSwitchWarned = 0;
-double gAccuracyWritten = 0;
-int gAccuracyLast = -1;
 
 double aggroFactor(int playerLvl, int mobLvl) {
     if (playerLvl <= 0 || mobLvl <= 0) return 1.0;
@@ -1272,12 +981,9 @@ double aggroFactor(int playerLvl, int mobLvl) {
     return 1.0;
 }
 
-// a monster's target switched from -> to: was it foreseen? then make the estimate agree with it
+// a monster's target switched from -> to: make the estimate agree with it
 void aggroSwitch(MobAggro &m, int from, int to) {
     double a = m.threat[from], b = m.threat[to];
-    gSwitches++;
-    if (b > 1.1 * a) gSwitchPredicted++;
-    if (b >= 0.9 * 1.1 * a) gSwitchWarned++;
     if (b <= 1.1 * a) m.threat[to] = 1.1 * a + 1;
 }
 
@@ -1339,8 +1045,7 @@ void hookAggro() {
     void *k = findClass("NetworkManager");
     const void *mt = k ? findMethod(k, "HandleMessage", 1) : nullptr;
     void *code = mt ? *reinterpret_cast<void *const *>(mt) : nullptr;
-    bool ok = code && hookFunction(code, (void *) my_HandleMessage, (void **) &orig_HandleMessage, "HandleMessage");
-    LOGI("addons: aggro hook NetworkManager.HandleMessage %s", ok ? "ok" : "FAILED");
+    if (code) hookFunction(code, (void *) my_HandleMessage, (void **) &orig_HandleMessage, "HandleMessage");
 }
 
 // ---- chat: rolls by flagged players (Community page) ---------------------------------------------
@@ -1354,7 +1059,6 @@ std::unordered_map<std::string, std::string> gChatFlags;  // name key (no caps /
 const void *mSetProcessed = nullptr;
 size_t oChatText = 0, oChatName = 0, oChatProcessed = 0, oChatChannel = 0;
 void *(*orig_CalcProcessed)(void *, void *, void *, void *, void *, void *, void *, void *) = nullptr;
-int gChatLogged = 0;
 
 std::string nameKey(const std::string &n) {
     std::string k;
@@ -1475,7 +1179,6 @@ std::string markedRoll(void *self, const std::string &line) {
     char col[8];
     snprintf(col, sizeof(col), "%06X", flagColour() & 0xFFFFFF);
     bool rich = line.find("<color") != std::string::npos;
-    LOGI("chat: flagged roll by %s (%s), colour %s", who.c_str(), label.c_str(), col);
     return rich ? std::string("<color=#") + col + ">[" + label + "] " + shown + "</color>"
                 : std::string("[") + col + "][" + label + "] " + shown + "[-]";
 }
@@ -1483,20 +1186,10 @@ std::string markedRoll(void *self, const std::string &line) {
 bool gCalcReturnsString = false;
 const void *mSetText = nullptr;
 
-void logChatLine(void *self, void *ret) {
-    if (!config().debugFiles || gChatLogged >= 40) return;
-    gChatLogged++;
-    LOGI("chat: ch=%d name=[%s] text=[%s] shown=[%s] returned=[%s]", oChatChannel ? at<int32_t>(self, oChatChannel) : -1,
-         oChatName ? monoString(at<void *>(self, oChatName)).c_str() : "",
-         monoString(at<void *>(self, oChatText)).c_str(), monoString(at<void *>(self, oChatProcessed)).c_str(),
-         gCalcReturnsString && ret ? monoString(ret).c_str() : "-");
-}
-
 void *my_CalcProcessed(void *a, void *b, void *c, void *d, void *e, void *f, void *g, void *h) {
     if (!a || !oChatText) return orig_CalcProcessed(a, b, c, d, e, f, g, h);
     if (gCalcReturnsString) {  // the finished line comes back: hand back the marked one instead
         void *r = orig_CalcProcessed(a, b, c, d, e, f, g, h);
-        logChatLine(a, r);
         std::string m = r ? markedRoll(a, monoString(r)) : "";
         if (!m.empty()) {
             if (void *str = newString(m.c_str())) return str;
@@ -1513,15 +1206,12 @@ void *my_CalcProcessed(void *a, void *b, void *c, void *d, void *e, void *f, voi
             }
         }
     }
-    void *r = orig_CalcProcessed(a, b, c, d, e, f, g, h);
-    logChatLine(a, r);
-    return r;
+    return orig_CalcProcessed(a, b, c, d, e, f, g, h);
 }
 
 void hookChat() {
     void *k = findClass("CChatTextWrapper");
     if (!k) {
-        LOGW("addons: chat hook: CChatTextWrapper not found");
         return;
     }
     oChatText = instOff(k, "m_theText");
@@ -1533,14 +1223,9 @@ void hookChat() {
     const void *calc = findMethod(k, "CalcProcessedText", -1);
     std::string ret = calc ? typeName(gA.method_get_return_type(calc)) : "";
     gCalcReturnsString = ret == "System.String";
-    std::string sig;
-    for (uint32_t i = 0; calc && i < gA.method_get_param_count(calc); i++)
-        sig += (i ? ", " : "") + typeName(gA.method_get_param(calc, i));
     void *code = calc ? *reinterpret_cast<void *const *>(calc) : nullptr;
-    bool ok = code && oChatText && gA.method_get_param_count(calc) <= 6 &&
-              hookFunction(code, (void *) my_CalcProcessed, (void **) &orig_CalcProcessed, "CalcProcessedText");
-    LOGI("addons: chat hook %s CChatTextWrapper.CalcProcessedText(%s) %s (text 0x%zx name 0x%zx shown 0x%zx set-text %d)",
-         ret.c_str(), sig.c_str(), ok ? "ok" : "FAILED", oChatText, oChatName, oChatProcessed, mSetText ? 1 : 0);
+    if (code && oChatText && gA.method_get_param_count(calc) <= 6)
+        hookFunction(code, (void *) my_CalcProcessed, (void **) &orig_CalcProcessed, "CalcProcessedText");
 }
 
 // Per player: 3 = a monster is on them, 2 = on them but someone is within 10% of taking it,
@@ -1602,7 +1287,6 @@ void maintainAggro(void *g, void *pl) {
 }
 
 std::map<int, AggroState> aggroStates() {
-    double now = nowSec();
     std::map<int, AggroState> out;
     std::unique_lock<std::mutex> l(gAggroLock);
     for (auto &entry : gAggro) {
@@ -1618,18 +1302,6 @@ std::map<int, AggroState> aggroStates() {
             s.state = std::max(s.state, top >= 0.9 * 1.1 * h ? 2 : 3);
             s.count++;
         }
-    }
-    // accuracy log: how many announced switches the estimate saw coming
-    if (config().debugFiles && gSwitches != gAccuracyLast && now - gAccuracyWritten > 30) {
-        gAccuracyWritten = now;
-        gAccuracyLast = gSwitches;
-        char b[256];
-        snprintf(b, sizeof(b), "target switches seen %d\npredicted (new target past 1.1x) %d (%.0f%%)\n"
-                               "warned (yellow or better first) %d (%.0f%%)\n", gSwitches, gSwitchPredicted,
-                 gSwitches ? 100.0 * gSwitchPredicted / gSwitches : 0.0, gSwitchWarned,
-                 gSwitches ? 100.0 * gSwitchWarned / gSwitches : 0.0);
-        l.unlock();
-        writeFile(path("aggro_accuracy.txt"), b);
     }
     return out;
 }
@@ -1713,7 +1385,7 @@ struct Input {
     Mat V, P;
     float me[3] = {0, 0, 0}, maxD = 0, raidRange = 0;
     int myId = -1;
-    double clocks[3] = {-1, -1, -1}, serverNow = -1;
+    double clocks[3] = {-1, -1, -1};
     std::vector<int> party;
     std::vector<Entity> entities;
     std::vector<EffectIn> effects;
@@ -1722,7 +1394,7 @@ struct Input {
     void clear() {  // keeps the memory: these are reused every frame
         known = uiOpen = haveMe = raid = false;
         myId = -1;
-        clocks[0] = clocks[1] = clocks[2] = serverNow = -1;
+        clocks[0] = clocks[1] = clocks[2] = -1;
         party.clear();
         entities.clear();
         effects.clear();
@@ -1736,7 +1408,6 @@ Input gPlatesNext, gPartyNext;          // the newest input waiting; an older on
 bool gPlatesWaiting = false, gPartyWaiting = false, gMeterWaiting = false, gWorkerIdle = false;
 std::vector<std::function<void()>> gTasks;  // one-off work, in order
 std::atomic<int> gVersion{0};           // goes up when the plates, frames or meter are worked out again
-std::atomic<int64_t> gWorkNs{0};        // time spent in runJobs since the last report
 
 void postTask(std::function<void()> f) {
     std::lock_guard<std::mutex> l(gJobLock);
@@ -1751,9 +1422,9 @@ void handOver(Input &in, Input &next, bool &waiting) {
 
 Text copyText(Input &in, void *s) {  // System.String, same limits as monoString
     Text t;
-    int32_t len = s ? at<int32_t>(s, 0x10) : 0;
+    int32_t len = s ? at<int32_t>(s, kStrLength) : 0;
     if (len <= 0 || len > 200) return t;
-    const uint16_t *c = &at<uint16_t>(s, 0x14);
+    const uint16_t *c = &at<uint16_t>(s, kStrChars);
     t.at = (uint32_t) in.text.size();
     t.len = (uint32_t) len;
     in.text.insert(in.text.end(), c, c + len);
@@ -1968,40 +1639,6 @@ void readPlates(void *g) {
     if (void *pl = gAd.gParty ? at<void *>(g, gAd.gParty) : nullptr)
         for (int i = 0, n = listCount(pl); i < n && i < 20; i++)
             if (void *m = listItem(pl, i)) in.party.push_back(gAd.sId ? at<int32_t>(m, gAd.sId) : -1);
-    // debug_files=1: every known mob with its raw values, every 5 s (addons_status.txt)
-    static double nextDebug = 0;
-    if (config().debugFiles) {
-        if (void *boxed = player && gAd.serverTime ? invoke(gAd.serverTime, player) : nullptr)
-            in.serverNow = *reinterpret_cast<double *>(gA.object_unbox(boxed));
-    }
-    if (config().debugFiles && nowSec() >= nextDebug) {
-        nextDebug = nowSec() + 5;
-        char buf[320];
-        std::string dbg = "# name | opinion | hp cur/max | level | combat | dist m | screen x,y | conv | aggro | icons | built | locked\n";
-        if (void *list = at<void *>(g, gAd.gMobs)) {
-            for (int i = 0, n = listCount(list); i < n && i < 400; i++) {
-                void *e = listItem(list, i);
-                if (!e) continue;
-                float sx = -1, sy = -1, d = -1;
-                if (!projectPoint(in, &at<float>(e, gAd.nPos), 2.3f, 1e9f, sx, sy, d)) { sx = sy = -1; }
-                void *icons = gAd.nIcons ? at<void *>(e, gAd.nIcons) : nullptr;
-                snprintf(buf, sizeof(buf), "%s | %d | %d/%d | %d | %d | %.0f | %.2f,%.2f | %d | %.1f | %d | %d | %d\n",
-                         mobNameFor(g, gAd.nTpl ? at<int32_t>(e, gAd.nTpl) : 0).c_str(), at<int32_t>(e, gAd.nOpinion),
-                         at<int32_t>(e, gAd.nCurHp), at<int32_t>(e, gAd.nMaxHp), at<int32_t>(e, gAd.nLevel),
-                         (int) at<bool>(e, gAd.nCombat), d, sx, sy, gAd.nConv ? at<int32_t>(e, gAd.nConv) : -9,
-                         gAd.nAggro ? at<float>(e, gAd.nAggro) : -9.f, icons ? listCount(icons) : -1,
-                         (int) (gAd.nMobData && at<void *>(e, gAd.nMobData) != nullptr),
-                         gAd.nLocked ? at<int32_t>(e, gAd.nLocked) : -9);
-                dbg += buf;
-            }
-        }
-        postTask([dbg] {
-            if (gEffectDebug.size() > 6000) gEffectDebug.erase(0, gEffectDebug.size() - 6000);
-            writeFile(path("addons_status.txt"), dbg + "\n# effects (wall time, expiry stamp, server clock, duration, left)\n" +
-                                                 gEffectDebug);
-            gEffectDebug.clear();
-        });
-    }
     // mobs and NPCs
     if (void *list = at<void *>(g, gAd.gMobs)) {
         const bool npcs = config().addonPlatesNpcs;
@@ -2075,11 +1712,6 @@ void writeEffects(const Input &in, const Entity &of, std::string &out, char tag)
             if (left < -0.5) continue;  // already over
         }
         char b[260];
-        if (enemy && config().debugFiles) {
-            snprintf(b, sizeof(b), "%.1f expiry %.2f server %.2f dur %.1f left %.1f\n", nowSec(), e.expiry, in.serverNow,
-                     e.duration, left);
-            gEffectDebug += b;
-        }
         auto tn = gEffectTypes.find(e.type);
         snprintf(b, sizeof(b), "%c|%s|%.1f|%.1f|%.2f|%d|%s\n", tag, tn == gEffectTypes.end() ? "" : tn->second.c_str(),
                  std::max(0.0, left), e.duration, e.amount, e.icon, name.c_str());
@@ -2297,7 +1929,6 @@ void handleSelectRequest(void *g) {
             looked = true;
             selectEntity = gKG ? findMethod(gKG, "SelectEntityWithIndex", 3) : nullptr;
             modelCtrl = instOff(findClass("CCharacter"), "m_modelController");
-            LOGI("addons: raid select %d model %zx", !!selectEntity, modelCtrl);
         }
         void *pcs = gAd.gPcs ? at<void *>(g, gAd.gPcs) : nullptr;
         void *pc = nullptr;
@@ -2345,9 +1976,9 @@ void handleSelectRequest(void *g) {
     if (!gAd.findAll || !gAd.pmType || !gAd.pmSelected) return note("Can't select");
     void *args[1] = {gAd.pmType};
     void *arr = invoke(gAd.findAll, nullptr, args);
-    int n = arr ? (int) at<uintptr_t>(arr, 0x18) : 0;
+    int n = arr ? (int) at<uintptr_t>(arr, kArrLength) : 0;
     for (int i = 0; i < n && i < 32; i++) {
-        void *w = at<void *>(arr, 0x20 + (size_t) i * 8);
+        void *w = at<void *>(arr, kArrData + (size_t) i * sizeof(void *));
         if (w && alive(w) && gAd.pmServerId && at<int32_t>(w, gAd.pmServerId) == id) {
             invoke(gAd.pmSelected, w);
             return;
@@ -2372,12 +2003,11 @@ void dictEach(void *dict, F fn) {
     void *entries = entriesOff ? at<void *>(dict, entriesOff) : nullptr;
     int count = countOff ? at<int32_t>(dict, countOff) : 0;
     if (!entries || count <= 0) return;
-    int len = (int) at<uintptr_t>(entries, 0x18);
-    // Entry<int, T>: int hashCode, int next, int key, (pad), T value -> 24 bytes, value at +16
+    int len = (int) at<uintptr_t>(entries, kArrLength);
     for (int i = 0; i < count && i < len && i < 20000; i++) {
-        uint8_t *e = reinterpret_cast<uint8_t *>(entries) + 0x20 + (size_t) i * 24;
-        if (*reinterpret_cast<int32_t *>(e) < 0) continue;  // a free slot
-        fn(*reinterpret_cast<int32_t *>(e + 8), *reinterpret_cast<void **>(e + 16));
+        const DictEntry &e = at<DictEntry>(entries, kArrData + (size_t) i * sizeof(DictEntry));
+        if (e.hash < 0) continue;  // a free slot
+        fn(e.key, e.value);
     }
 }
 
@@ -2445,7 +2075,6 @@ void loadGameEffects(void *g) {
         out += e.name + "\t" + std::to_string(e.icon) + "\t" +
                std::to_string(e.duration < 0 ? -1 : (int) std::lround(e.duration)) + "\t" + e.type + "\t" + desc + "\n";
     }
-    LOGI("addons: %zu effects read from the game (%zu by name)", gEffectById.size(), byName.size());
     postTask([out] {
         std::string old;
         readFile(path("icons/status/catalog.txt"), old);
@@ -2453,7 +2082,6 @@ void loadGameEffects(void *g) {
         mkdir(path("icons").c_str(), 0777);
         mkdir(path("icons/status").c_str(), 0777);
         writeFile(path("icons/status/catalog.txt"), out);
-        LOGI("addons: effect list written");
     });
 }
 
@@ -2472,7 +2100,6 @@ void refreshMyEffects(void *pl) {
                 strcmp(gA.class_get_namespace(k), "Balance.Model.Templates.Skills.Client") == 0)
                 effOff = instOff(k, "StatusEffectId");
         }
-        LOGI("addons: my spells: skills %zx template %zx effect id %zx", skillsOff, tplOff, effOff);
     }
     if (!pl || !skillsOff || !tplOff || !effOff || gEffectById.empty()) return;
     void *list = at<void *>(pl, skillsOff);
@@ -2483,12 +2110,6 @@ void refreshMyEffects(void *pl) {
         if (!tpl) continue;
         auto it = gEffectById.find(at<int32_t>(tpl, effOff));
         if (it != gEffectById.end() && !it->second.name.empty()) mine.insert(it->second.name);
-    }
-    static int logs = 0;
-    if (logs++ < 2) {
-        std::string s;
-        for (const auto &m : mine) s += m + ", ";
-        LOGI("addons: my spells: %zu effects: %s", mine.size(), s.substr(0, 300).c_str());
     }
     postTask([mine] {
         gMyEffects = mine;
@@ -2570,7 +2191,6 @@ void lookIcons(void *g) {
                     for (int i = 0; i < (int) gA.method_get_param_count(m); i++) seen += typeName(gA.method_get_param(m, i)) + ",";
                     seen += ") ";
                 }
-            LOGI("addons: icon capture: GetTemporary overloads: %s", seen.substr(0, 400).c_str());
             void *kd = findClassIn(core, "UnityEngine", "RenderTextureDescriptor");
             const void *getD = methodWith(k, "GetTemporary", 1, "UnityEngine.RenderTextureDescriptor");
             if (kd && getD && gA.class_value_size) {
@@ -2591,7 +2211,6 @@ void lookIcons(void *g) {
                     }
                 }
                 if (gIc.descCtor) { gIc.rtGet = getD; gIc.rtParams = -1; }
-                LOGI("addons: icon capture: descriptor size %d ctor %d params", gIc.descSize, gIc.descCtorParams);
             }
         }
         gIc.rtRelease = methodWith(k, "ReleaseTemporary", 1);
@@ -2615,9 +2234,6 @@ void lookIcons(void *g) {
     gIc.ok = gIc.loadIcon && gIc.spriteTex && gIc.spriteRect && gIc.texW && gIc.texH && gIc.rtGet && gIc.rtRelease &&
              gIc.rtActive && gIc.rtSetActive && gIc.blit && gIc.t2dCtor && gIc.readPixels && gIc.getPixels &&
              gA.object_new && !gIconNames.empty();
-    LOGI("addons: icon capture %s (%zu icon names; load %d sprite %d/%d rt %d(%d)/%d blit %d tex2d %d/%d pixels %d)",
-         gIc.ok ? "ready" : "NOT available", gIconNames.size(), !!gIc.loadIcon, !!gIc.spriteTex, !!gIc.spriteRect,
-         !!gIc.rtGet, gIc.rtParams, !!gIc.rtSetActive, !!gIc.blit, !!gIc.t2dCtor, !!gIc.readPixels, !!gIc.getPixels);
 }
 
 // RGBA pixels (rows top to bottom) -> a PNG file's bytes.
@@ -2697,8 +2313,6 @@ bool captureIcon(int id) {
             if (exc) break;
             if (memcmp(buf + off, &aw, 4) == 0 && memcmp(buf + off + 4, &ah, 4) == 0) { data = buf + off; break; }
         }
-        static int logs = 0;
-        if (logs++ < 1) LOGI("addons: icon capture: descriptor %s (exception %d)", data ? (data == buf + 16 ? "ok" : "shifted") : "not set", !!exc);
         if (data) {
             void *ag[1] = {data};
             rt = invoke(gIc.rtGet, nullptr, ag);
@@ -2722,9 +2336,9 @@ bool captureIcon(int id) {
             void *ar[3] = {rect, &dx, &dy};
             invoke(gIc.readPixels, t2d, ar);
             void *px = invoke(gIc.getPixels, t2d);  // Color32[]: RGBA bytes, rows bottom to top
-            int len = px ? (int) at<uintptr_t>(px, 0x18) : 0;
+            int len = px ? (int) at<uintptr_t>(px, kArrLength) : 0;
             if (len == w * h) {
-                const uint8_t *src = reinterpret_cast<const uint8_t *>(px) + 0x20;
+                const uint8_t *src = reinterpret_cast<const uint8_t *>(px) + kArrData;
                 std::vector<uint8_t> rgba((size_t) w * h * 4);
                 for (int y = 0; y < h; y++)
                     memcpy(&rgba[(size_t) y * w * 4], src + (size_t) (h - 1 - y) * w * 4, (size_t) w * 4);
@@ -2754,11 +2368,17 @@ void wantIcon(int id) {
     gIconWanted.push_back(id);
 }
 
-// Per frame: one wanted icon; otherwise, a few times a second, the next one of all the game's effects.
+std::atomic<bool> gAddonInWorld{false}, gAddonInCombat{false};
+// Per frame: one wanted icon (on screen, each only once ever); otherwise, a few times a second, the next one of all the
+// game's effects. They're stored in Download/ShaderFx/icons/status and never read again, also after an update. Reading one
+// holds the game up (100 ms on a slow tablet): there, never in a fight, and with pauses in between.
 void iconTick(void *g) {
     if (!g || gEffectById.empty()) return;
     lookIcons(g);
     if (!gIc.ok) return;
+    static bool slow = lowMemoryDevice();
+    static double nextWanted = 0, nextSlow = nowSec() + (slow ? 30 : 0);
+    if (slow && (gAddonInCombat || nowSec() < nextWanted)) return;
     int id = -1;
     {
         std::lock_guard<std::mutex> l(gIconLock);
@@ -2767,8 +2387,7 @@ void iconTick(void *g) {
             gIconWanted.erase(gIconWanted.begin());
         }
     }
-    static double nextSlow = 0;
-    if (id < 0 && due(nextSlow, 0.33)) {
+    if (id < 0 && due(nextSlow, slow ? 30 : 0.33)) {
         static auto next = gEffectById.begin();
         while (next != gEffectById.end() && (next->second.icon < 0 || gIconTried.count(next->second.icon))) ++next;
         if (next == gEffectById.end()) return;
@@ -2777,8 +2396,10 @@ void iconTick(void *g) {
     if (id < 0 || gIconTried.count(id)) return;
     gIconTried.insert(id);
     if (iconOnDisk(id)) return;
-    static int made = 0;
-    if (captureIcon(id) && made++ < 5) LOGI("addons: icon %d (%s) saved from the game", id, gIconNames[id].c_str());
+    const double from = nowSec();
+    captureIcon(id);
+    if (!slow && nowSec() - from > 0.008) slow = true;
+    nextWanted = nowSec() + 2;
 }
 
 // The game's own party list (CUI_PartyMember entries): hidden / shown again. Hidden ones can't be
@@ -2797,9 +2418,9 @@ void applyGameParty() {
     if (hide && gAd.findAll && gAd.pmType) {
         void *args[1] = {gAd.pmType};
         void *arr = invoke(gAd.findAll, nullptr, args);
-        int n = arr ? (int) at<uintptr_t>(arr, 0x18) : 0;
+        int n = arr ? (int) at<uintptr_t>(arr, kArrLength) : 0;
         for (int i = 0; i < n && i < 32; i++) {
-            void *w = at<void *>(arr, 0x20 + (size_t) i * 8);
+            void *w = at<void *>(arr, kArrData + (size_t) i * sizeof(void *));
             void *go = (w && alive(w)) ? invoke(getGo, w) : nullptr;
             if (!go) continue;
             bool off = false;
@@ -2903,7 +2524,6 @@ void runJobs() {
     if (doMeter) buildMeter();
     if (doPlates || doParty || doMeter) ++gVersion;
     for (auto &t : tasks) t();
-    gWorkNs += (int64_t) ((nowSec() - start) * 1e9);
 }
 
 void *addonThread(void *) {
@@ -2928,7 +2548,6 @@ void startJobs() {
         pthread_t t;
         running = pthread_create(&t, nullptr, addonThread, nullptr) == 0;
         if (running) pthread_detach(t);
-        LOGI("addons: own thread %s", running ? "started" : "NOT available, using the game's");
     }
     if (!running || !config().addonThread) return runJobs();
     bool wake;
@@ -2939,7 +2558,6 @@ void startJobs() {
     if (wake) gJobReady.notify_one();
 }
 
-std::atomic<bool> gAddonInWorld{false}, gAddonInCombat{false};
 
 // ---- boss timers ------------------------------------------------------------------------------
 // Every enemy near you, by server id: was it alive when we last looked? One that goes from alive to
@@ -3049,8 +2667,6 @@ void watchRolls(void *g) {
             fCtrl = staticField(k, "instance");
             oItems = instOff(k, "m_masterItemsManager");
         }
-        LOGI("addons: roll check gear 0x%zx items %d/0x%zx name %d level %d effect id 0x%zx", oEquip, !!fCtrl, oItems, !!mName,
-             !!mLevel, gAd.tplId);
     }
     void *player = gAd.gPlayer ? at<void *>(g, gAd.gPlayer) : nullptr;
     void *boxed = (player && gAd.getPos) ? invoke(gAd.getPos, player) : nullptr;
@@ -3089,7 +2705,6 @@ void watchRolls(void *g) {
     if (zone != loggedZone || loggedArea != (area ? area->index : -1)) {
         loggedArea = area ? area->index : -1;
         loggedZone = zone;
-        LOGI("roll: zone %d at %.1f %.1f %.1f%s", zone, me[0], me[1], me[2], area ? " (in a spawn area)" : "");
     }
     if (area) {
         out += "XA|" + std::to_string(area->index) + "\n";
@@ -3138,11 +2753,11 @@ void watchRolls(void *g) {
     std::string selfName = any && myData && gAd.dName ? monoString(at<void *>(myData, gAd.dName)) : "";
     void *inventory = !selfName.empty() && oInventory ? at<void *>(myData, oInventory) : nullptr;
     void *worn = inventory && oWorn ? at<void *>(inventory, oWorn) : nullptr;
-    if (worn && at<uintptr_t>(worn, 0x18) >= 15 && mTemplate && gAd.dClass && gAd.cEffects) {
+    if (worn && at<uintptr_t>(worn, kArrLength) >= 15 && mTemplate && gAd.dClass && gAd.cEffects) {
         int32_t gear[15] = {};
         bool valid = true;
         for (int32_t slot = 0; slot < 15; ++slot) {
-            if (!at<void *>(worn, 0x20 + slot * sizeof(void *))) continue;
+            if (!at<void *>(worn, kArrData + slot * sizeof(void *))) continue;
             void *args[] = {&slot};
             gear[slot] = boxedInt(invoke(mTemplate, inventory, args));
             if (gear[slot] <= 0) { valid = false; break; }  // unreadable isn't empty
@@ -3161,10 +2776,10 @@ void watchRolls(void *g) {
             std::string name = monoString(at<void *>(pc, gAd.pName));
             if (name.empty() || name == selfName) continue;
             void *arr = at<void *>(pc, oEquip);
-            if (!arr || at<uintptr_t>(arr, 0x18) < 15) continue;  // unreadable gear is not 15 empty slots
+            if (!arr || at<uintptr_t>(arr, kArrLength) < 15) continue;  // unreadable gear is not 15 empty slots
             int32_t gear[15];
             for (int slot = 0; slot < 15; ++slot)
-                gear[slot] = at<int32_t>(arr, 0x20 + (size_t) slot * 4);
+                gear[slot] = at<int32_t>(arr, kArrData + (size_t) slot * 4);
             emitGear(gear, gAd.pEffects ? at<void *>(pc, gAd.pEffects) : nullptr,
                      gAd.pClass ? at<int32_t>(pc, gAd.pClass) : -1, name,
                      inside);
@@ -3283,16 +2898,10 @@ ZoneFog readZoneFog() {
 
 void refreshZoneFog() {
     ZoneFog f;
-    if (config().enabled && config().depthEffects && config().zoneFogFix && config().hudExclude)
+    if (config().zoneFogFix)
         f=readZoneFog();
     f.expires=nowSec()+0.6;
     std::lock_guard<std::mutex> guard(zoneFogMutex);
-    static double lastReport = 0;
-    if (f.mode!=zoneFog.mode || (config().stats && f.mode && f.expires-lastReport>5.0)) {
-        lastReport=f.expires;
-        LOGI("zone fog source %.0f, range %.1f..%.1f density %.4f RGB %.2f %.2f %.2f",
-             f.mode,f.start,f.end,f.density,f.rgb[0],f.rgb[1],f.rgb[2]);
-    }
     zoneFog=f;
     zoneFogActive=f.mode!=0;
 }
@@ -3321,8 +2930,6 @@ void attachRenderEvent() {
             count = findMethod(kCam, "get_commandBufferCount", 0);
         }
         if (!ctor || !issue || !add || !count || !oCam || !gA.object_new || !gA.gchandle_new) {
-            LOGW("render event: not available (%d %d %d %d %zx), using the old HUD detection", !!ctor, !!issue, !!add,
-                 !!count, oCam);
             broken = true;
             return;
         }
@@ -3347,7 +2954,6 @@ void attachRenderEvent() {
         void *args[2] = {&callback, &id};
         if (b && !exc) gA.runtime_invoke(issue, b, args, &exc);
         if (!b || exc) {
-            LOGW("render event: could not build the command buffer, using the old HUD detection");
             broken = true;
             return;
         }
@@ -3359,13 +2965,10 @@ void attachRenderEvent() {
         gA.runtime_invoke(add, cam, args, &exc);
     }
     if (exc) {
-        LOGW("render event: AddCommandBuffer threw an exception, using the old HUD detection");
         broken = true;
         return;
     }
     attachedTo = cam;
-    static int logs = 0;
-    if (logs++ < 20) LOGI("render event: attached to the game camera");
 }
 
 // ---- work the game does twice -------------------------------------------------------------------
@@ -3379,7 +2982,6 @@ void (*orig_TextBoxUpdate)(void *, const void *) = nullptr;
 void (*orig_SetText)(void *, void *, const void *) = nullptr;
 size_t oTmpText = 0;
 bool gInTextBox = false;
-int gTextsSkipped = 0, gLabelsSkipped = 0, gLabelsDone = 0;
 
 void my_TextBoxUpdate(void *self, const void *method) {
     gInTextBox = true;
@@ -3390,8 +2992,8 @@ void my_TextBoxUpdate(void *self, const void *method) {
 bool sameString(void *a, void *b) {
     if (a == b) return true;
     if (!a || !b) return false;
-    int n = at<int32_t>(a, 16);  // length, then UTF-16
-    return n == at<int32_t>(b, 16) && memcmp(&at<char>(a, 20), &at<char>(b, 20), (size_t) n * 2) == 0;
+    int n = at<int32_t>(a, kStrLength);  // length, then UTF-16
+    return n == at<int32_t>(b, kStrLength) && memcmp(&at<char>(a, kStrChars), &at<char>(b, kStrChars), (size_t) n * 2) == 0;
 }
 
 void my_SetText(void *self, void *text, const void *method) {
@@ -3403,7 +3005,6 @@ void my_SetText(void *self, void *text, const void *method) {
         repeats = same ? repeats + 1 : 0;
         if (repeats > kSettle) {
             repeats = kSettle + 1;
-            gTextsSkipped++;
             return;
         }
     }
@@ -3426,12 +3027,10 @@ void my_LabelAngle(void *model, void *game, const void *method) {
         LabelDone &was = gLabelDone[((uintptr_t) model >> 4) * 2654435761u >> 22 & 1023];
         if (was.model == now.model && was.frame == now.frame && was.angle == now.angle && was.scale == now.scale &&
             was.active == now.active) {
-            gLabelsSkipped++;
             return;
         }
         was = now;
     }
-    gLabelsDone++;
     orig_LabelAngle(model, game, method);
 }
 
@@ -3447,53 +3046,77 @@ void hookRepeats() {
     }
     oTmpText = instOff(tmp, "m_text");
     void *update = codeOf(findClass("CInGameTextBox"), "Update", 0);
-    bool texts = oTmpText && setText && update &&
-                 hookFunction(setText, (void *) my_SetText, (void **) &orig_SetText, "TMP_Text.SetText") &&
-                 hookFunction(update, (void *) my_TextBoxUpdate, (void **) &orig_TextBoxUpdate, "CInGameTextBox.Update");
+    if (oTmpText && setText && update &&
+        hookFunction(setText, (void *) my_SetText, (void **) &orig_SetText, "TMP_Text.SetText"))
+        hookFunction(update, (void *) my_TextBoxUpdate, (void **) &orig_TextBoxUpdate, "CInGameTextBox.Update");
     // the label's fields have no readable names: make sure the code still reads them from the same places
     auto *label = static_cast<const uint32_t *>(codeOf(findClass("CMD5_Model"), "setFloatyLabelAngle", 1));
     bool known = label && label[0x210 / 4] == 0x39442268 && label[0x264 / 4] == 0xbd411660 && label[0x294 / 4] == 0xbd40f662;
-    bool labels = known && hookFunction((void *) label, (void *) my_LabelAngle, (void **) &orig_LabelAngle,
+    if (known) hookFunction((void *) label, (void *) my_LabelAngle, (void **) &orig_LabelAngle,
                                         "CMD5_Model.setFloatyLabelAngle");
-    LOGI("repeats: message box %s, name labels %s", texts ? "ok" : "left alone", labels ? "ok" : "left alone");
 }
 
-void reportRepeats(int frames) {
-    LOGI("repeats: a frame, %.2f message texts left out, name labels %.1f turned and %.1f left out",
-         (double) gTextsSkipped / frames, (double) gLabelsDone / frames, (double) gLabelsSkipped / frames);
-    gTextsSkipped = gLabelsDone = gLabelsSkipped = 0;
-}
 #else
 uint32_t gGameFrame = 1;
 void hookRepeats() {}
-void reportRepeats(int) {}
 #endif
+
+#include "GameDataFx.h"
+#include "EffectsFx.h"
+#include "GameRewriteFx.h"
+#include "CpuRewriteFx.h"
+#include "RigidFx.h"
+#include "MergeFx.h"
+#include "JobsFx.h"
+#include "AnimFx.h"
+#include "GrabFx.h"
+#include "BalanceFx.h"
 
 void my_CtrlUpdate(void *self, const void *method) {
     ++gGameFrame;
     orig_CtrlUpdate(self, method);
+    freeDatabaseText(self);
     worldTick();
+    tickRewrites();
+    tickCpu();
+    tickRigid();
+    tickMerge();
+    tickBlending();
+    tickJobs();
 }
 
-// Freeze recorder: how often the script memory was cleaned up, and who asks for the asset cleanup.
-int (*gCollectionCount)(int, const void *) = nullptr;
+// The loading screen asks for the clean-up of unused things twice: see tickLoadingScreen in CpuRewriteFx.h.
 void *(*orig_UnloadUnused)(const void *) = nullptr;
 
 void *my_UnloadUnused(const void *method) {
-    freezeAssetCleanup((uintptr_t) __builtin_return_address(0));
+    if (secondUnloadComes((uintptr_t) __builtin_return_address(0))) return nullptr;  // that caller doesn't look at the answer
     return orig_UnloadUnused(method);
 }
 
-void hookFreezeSources() {
+void hookUnloads() {
     auto codeOf = [](void *k, const char *name, int params) {
         const void *m = k ? findMethod(k, name, params) : nullptr;
         return m ? *reinterpret_cast<void *const *>(m) : nullptr;
     };
-    gCollectionCount = reinterpret_cast<int (*)(int, const void *)>(
-            codeOf(findClassIn("mscorlib.dll", "System", "GC"), "CollectionCount", 1));
     void *unload = codeOf(findClassIn("UnityEngine.CoreModule.dll", "UnityEngine", "Resources"), "UnloadUnusedAssets", 0);
-    bool ok = unload && hookFunction(unload, (void *) my_UnloadUnused, (void **) &orig_UnloadUnused, "Resources.UnloadUnusedAssets");
-    LOGI("freeze recorder: script cleanup counter %s, asset cleanup %s", gCollectionCount ? "ok" : "missing", ok ? "ok" : "missing");
+    if (unload) hookFunction(unload, (void *) my_UnloadUnused, (void **) &orig_UnloadUnused, "Resources.UnloadUnusedAssets");
+}
+
+// The engine keeps the unpacked source text of every shader variant it has read, used or not (60 MB in this game). It has a
+// limit for that, which the game leaves off: with it, only the piece read last stays per shader and others are unpacked again
+// from the game's files if they're ever needed. Counts for shaders loaded after this, so it has to be early.
+void limitShaderText() {
+    if (!lowMemoryDevice() || !config().shaderTextLimit) return;
+    void *h = xdl_open("libil2cpp.so", XDL_DEFAULT);
+    void *(*icall)(const char *) = nullptr;
+    if (!h || !load(h, "il2cpp_resolve_icall", icall)) return;
+    for (int i = 0; i < 400; i++, usleep(25 * 1000)) {
+        if (!gA.domain_get()) continue;
+        auto set = (void (*)(int)) icall("UnityEngine.Shader::set_maximumChunksOverride");
+        if (!set) continue;
+        set(1);
+        return;
+    }
 }
 
 void *worldThread(void *) {
@@ -3503,17 +3126,17 @@ void *worldThread(void *) {
         if (!h) usleep(250 * 1000);
     }
     if (!h || !loadApi(h)) {
-        LOGW("world: il2cpp API not available");
         return nullptr;
     }
     load(h, "il2cpp_field_static_set_value", field_static_set_value);
+    db::early(h);
     // The library loads long before the il2cpp runtime is initialised; asking it for the domain
     // too early crashes inside il2cpp (seen on a fast phone). Wait until the game's scripts run.
     for (int i = 0; i < 600 && !unityScriptsRunning(); i++) usleep(250 * 1000);
     if (!unityScriptsRunning()) {
-        LOGW("world: game scripts never started - draw limits not applied");
         return nullptr;
     }
+    limitShaderText();
     sleep(2);
     void *domain = nullptr;
     for (int i = 0; i < 600 && !gGame; i++) {
@@ -3530,29 +3153,30 @@ void *worldThread(void *) {
         }
     }
     if (!gGame) {
-        LOGW("world: game assembly not found");
         return nullptr;
     }
-    writeDump();
-    if (!config().worldTweaks) LOGI("world: world_tweaks=0, draw limits left alone");
     resolve();
+    hookEffects();  // before the game has read its database
+    hookRewrites();
+    hookCpu();
+    hookRigid();
+    hookMerge();
+    hookBlending();
+    hookGrabs();
+    hookLoading();
     hookDamage();
     hookAggro();
     hookChat();
     if (config().worldTweaks) hookSceneryRange();
-    hookFreezeSources();
+    hookUnloads();
     hookRepeats();
     gReadyForTicks = true;
     void *ctrl = findClass("CController");
     const void *upd = ctrl ? findMethod(ctrl, "Update", 0) : nullptr;
     void *code = upd ? *reinterpret_cast<void *const *>(upd) : nullptr;
     if (!code || !hookFunction(code, (void *) my_CtrlUpdate, (void **) &orig_CtrlUpdate, "CController.Update")) {
-        LOGW("world: could not hook CController.Update - draw limits not applied");
         return nullptr;
     }
-    LOGI("world: draw limits active (creatures %d, players %d, distance x%.2f, max distance %d)",
-         config().worldMobDraw.load(), config().worldPlayerDraw.load(), config().worldDrawMult.load(),
-         (int) config().worldMaxDistance.load());
     return nullptr;
 }
 
@@ -3603,35 +3227,10 @@ void addonsChatFlags(const std::string &list) {
     gChatFlags.swap(m);
 }
 
-std::string gameMethodAt(uintptr_t address) {
-    size_t count = 0;
-    const void **as = gA.domain_get_assemblies(gA.domain_get(), &count);
-    uintptr_t best = 0;
-    std::string name = "unknown";
-    for (size_t a = 0; a < count; a++) {
-        const void *img = gA.assembly_get_image(as[a]);
-        for (size_t i = 0, n = gA.image_get_class_count(img); i < n; i++) {
-            void *k = gA.image_get_class(img, i), *it = nullptr;
-            if (!k) continue;
-            while (const void *m = gA.class_get_methods(k, &it)) {
-                uintptr_t code = *reinterpret_cast<const uintptr_t *>(m);
-                if (code <= address && code > best) {
-                    best = code;
-                    name = className(k) + "." + gA.method_get_name(m);
-                }
-            }
-        }
-    }
-    char off[24];
-    snprintf(off, sizeof(off), " +0x%zx", (size_t) (address - best));
-    return name + off;
-}
-
 void worldTick() {
     if (!gReadyForTicks.load()) return;
-    freezeGameTick(gA.gc_get_used_size ? gA.gc_get_used_size() : 0, gCollectionCount ? gCollectionCount(0, nullptr) : 0);
-    static double nextLimits = nowSec() + 2, nextAttach = 0, nextReport = 0, spent = 0;
-    static int frames = 0;
+    coresGameThread();
+    static double nextLimits = nowSec() + 2, nextAttach = 0;
     // Sample independently of frame rate. A slow frame rate must not expire active fog.
     static double nextFog=0;
     double now=nowSec();
@@ -3643,7 +3242,6 @@ void worldTick() {
     }
     {
         PerfScope perf(kPerfWorld);
-        FreezeTimer timer(kFreezeLimits);
         if (due(nextLimits, 2.0)) applyOnMainThread();
         if (due(nextAttach, 0.5)) attachRenderEvent();
     }
@@ -3654,7 +3252,6 @@ void worldTick() {
     }
     projectionRead=false;
     {
-        FreezeTimer timer(kFreezeAddons);
         {
             PerfScope perf(kPerfShared);
             addonsOnMainThread();
@@ -3663,17 +3260,6 @@ void worldTick() {
             PerfScope perf(kPerfFog);
             readCameraWithoutLabels();
         }
-    }
-    spent += nowSec() - now;
-    ++frames;
-    if (due(nextReport, 5.0)) {
-        double work = gWorkNs.exchange(0) / 1e6;
-        if (config().stats)
-            LOGI("game thread: BlackBox FX takes %.3f ms a frame; overlays %.3f ms a frame on %s (%d frames)",
-                 spent * 1000 / frames, work / frames, config().addonThread ? "our own thread" : "the same thread (included)", frames);
-        if (config().stats) reportRepeats(frames);
-        spent = 0;
-        frames = 0;
     }
 }
 

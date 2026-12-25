@@ -2,10 +2,8 @@ package top.niunaijun.blackbox.closecode;
 
 import java.io.File;
 
-import top.niunaijun.blackbox.utils.Slog;
 
 final class ShaderFxLaunchGuard {
-    private static final String TAG = "ShaderFx";
     private static final int FAILURES_FOR_SAFE_MODE = 2;
 
     static final File PENDING = new File(ShaderFxFiles.DIR, ".launch_pending");
@@ -20,7 +18,6 @@ final class ShaderFxLaunchGuard {
         int failures = readInt(FAILURES);
         if (PENDING.exists()) {
             failures++;
-            Slog.w(TAG, "previous launch of " + packageName + " ended early (" + failures + " in a row)");
         }
         ShaderFxFiles.write(FAILURES, String.valueOf(failures));
         ShaderFxFiles.write(PENDING, packageName + " " + gameVersion + " " + System.currentTimeMillis());
@@ -32,7 +29,6 @@ final class ShaderFxLaunchGuard {
                     + "about 20 seconds - possibly a game update that doesn't get along with one of the deeper hooks.\n\n"
                     + "In safe mode only the shader pass at the end of each frame runs (HUD included).\n"
                     + "Leave safe mode from the in-game menu, or delete this file.\n");
-            Slog.w(TAG, "entering safe mode after " + failures + " early exits");
         }
     }
 

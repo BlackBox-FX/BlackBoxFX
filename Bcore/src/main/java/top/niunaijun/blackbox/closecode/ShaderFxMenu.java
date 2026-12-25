@@ -104,7 +104,6 @@ final class ShaderFxMenu {
     }
 
     private void show() {
-        long began = SystemClock.uptimeMillis();
         dialog = new Dialog(activity, android.R.style.Theme_Material_Dialog_NoActionBar);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         Window window = dialog.getWindow();
@@ -148,12 +147,6 @@ final class ShaderFxMenu {
         window.clearFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
         sDialog = dialog;
         updateStats();
-        logTime("menu opened", began);
-    }
-
-    // "... in N ms": measured once the UI thread is free again
-    private void logTime(String what, long began) {
-        handler.post(() -> android.util.Log.i("ShaderFx", what + " in " + (SystemClock.uptimeMillis() - began) + " ms"));
     }
 
     private void go(int page) {
@@ -167,9 +160,7 @@ final class ShaderFxMenu {
             show();
             return;
         }
-        long began = SystemClock.uptimeMillis();
         fillPage();
-        logTime("menu page " + sPage, began);
     }
 
     private static void applySettings() {
@@ -360,7 +351,7 @@ final class ShaderFxMenu {
             ShaderFxFiles.setConfig("preset", name);
             applySettings();
         });
-        choice(fx, "Frame rate", Arrays.asList("30", "45", "60", "90", "120", "144", "165", "180", "200"), get(cfg, "target_fps", "60"), v -> {
+        choice(card(root, "Game"), "Frame rate", Arrays.asList("30", "45", "60", "90", "120", "144", "165", "180", "200"), get(cfg, "target_fps", "60"), v -> {
             ShaderFxFiles.setConfig("target_fps", v);
             applySettings();
         });
@@ -422,8 +413,6 @@ final class ShaderFxMenu {
                 v -> ShaderFxFiles.setConfig("bloom_threshold", ShaderFxFiles.formatFloat(v)));
         toggle(light, "Depth effects", enhanced ? "Contact shadows and haze" : "Shadows, depth of field, haze",
                 "1".equals(cfg.get("depth_effects")), on -> setLive("depth_effects", on));
-        toggle(light, "Zone fog correction", "Same fog on rocks, cliffs and ground in bright zones. Requires Depth effects and HUD exclusion.",
-                !"0".equals(cfg.get("zone_fog_fix")), on -> setLive("zone_fog_fix", on));
 
         LinearLayout colour = card(root, "Colour");
         List<String> luts = new ArrayList<>();
@@ -452,6 +441,9 @@ final class ShaderFxMenu {
             ShaderFxFiles.setConfig("world_mob_draw", String.valueOf(n));
             ShaderFxFiles.setConfig("world_player_draw", String.valueOf(Math.min(n, 200)));
         });
+        // not one of the effects: stays on when they are switched off
+        toggle(card(root, "Fog"), "Zone fog correction", null,
+                !"0".equals(cfg.get("zone_fog_fix")), on -> setLive("zone_fog_fix", on));
     }
 
     private void buildTuningPage(LinearLayout root) {
@@ -1363,12 +1355,12 @@ final class ShaderFxMenu {
     private void updateFpsLabel() {
         if (statsView == null) return;
         String[] s = ShaderFxNative.stats().split(";");
-        if (particleStatus != null && s.length >= 13) {
-            String msg = !s[8].equals("0") ? s[9] + " of " + s[8] + " matched draws enhanced this frame" :
-                    s[6].equals("0") && s[12].equals("0") ? "No shader matches yet" : "No supported draw in this frame";
-            particleStatus.setText(msg + "\nPrograms " + s[10] + "   Layouts " + s[11] + "   Linked matches " + s[12]
-                    + "\nSource candidates " + s[5] + "   Matched " + s[6] + "   Rejected " + s[7]);
-            particleStatus.setTextColor(s[9].equals("0") ? DIM : 0xFF9AD677);
+        if (particleStatus != null && s.length >= 11) {
+            String msg = !s[6].equals("0") ? s[7] + " of " + s[6] + " matched draws enhanced this frame" :
+                    s[4].equals("0") && s[10].equals("0") ? "No shader matches yet" : "No supported draw in this frame";
+            particleStatus.setText(msg + "\nPrograms " + s[8] + "   Layouts " + s[9] + "   Linked matches " + s[10]
+                    + "\nSource candidates " + s[3] + "   Matched " + s[4] + "   Rejected " + s[5]);
+            particleStatus.setTextColor(s[7].equals("0") ? DIM : 0xFF9AD677);
         }
         statsView.setText(String.format(Locale.ROOT, "\u00b7  %.0f fps", parse(s.length > 0 ? s[0] : null, 0)));
     }

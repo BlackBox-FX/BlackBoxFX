@@ -73,7 +73,6 @@ void *followBranch(void *p) {
 void disableCheatDetectors(void *domain) {
     size_t count = 0;
     const void **assemblies = gApi.domain_get_assemblies(domain, &count);
-    int hooked = 0;
     for (size_t a = 0; a < count; a++) {
         const void *image = gApi.assembly_get_image(assemblies[a]);
         const char *imageName = gApi.image_get_name(image);
@@ -95,11 +94,10 @@ void disableCheatDetectors(void *domain) {
                 }
                 void *code = *reinterpret_cast<void *const *>(m);
                 void *orig = nullptr;
-                if (code && hookFunction(followBranch(code), (void *) noOpInstance, &orig, name)) hooked++;
+                if (code) hookFunction(followBranch(code), (void *) noOpInstance, &orig, name);
             }
         }
     }
-    LOGI("%d methods disabled", hooked);
 }
 
 void *detectorThread(void *) {

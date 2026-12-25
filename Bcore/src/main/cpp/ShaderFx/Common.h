@@ -1,6 +1,5 @@
 #pragma once
 
-#include <android/log.h>
 
 #include <atomic>
 #include <cmath>
@@ -8,10 +7,6 @@
 #include <mutex>
 #include <string>
 
-#define FX_TAG "ShaderFx"
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, FX_TAG, __VA_ARGS__)
-#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, FX_TAG, __VA_ARGS__)
-#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, FX_TAG, __VA_ARGS__)
 
 namespace fx {
 
@@ -64,7 +59,7 @@ struct Config {
     std::atomic<bool> particles{false}, particleFlow{true};
     std::atomic<float> particleStrength{0.8f};
     std::atomic<bool> zoneFogFix{true};
-    std::atomic<bool> enabled{true};
+    std::atomic<bool> enabled{false};
     std::atomic<bool> mipmaps{true};
     // Post-process anti-aliasing on the 3D scene (works on any GPU, unlike MSAA).
     std::atomic<bool> enhancedSmaa{true};
@@ -88,6 +83,13 @@ struct Config {
     std::atomic<bool> hookEgl{true};            // 32-bit colour / MSAA window config
     std::atomic<bool> hookTextures{true};       // anisotropic + trilinear filtering
     std::atomic<bool> hookRenderTargets{true};  // 32-bit / MSAA scene render targets
+    std::atomic<bool> spreadThreads{true};      // helper threads off the two fast cores (CoresFx.cpp)
+    std::atomic<bool> gpuSkinning{true};        // characters bent into shape on the graphics chip (SkinningFx.cpp)
+    std::atomic<bool> parallelOff{false};       // ParallelFx.cpp, read at the start
+    std::atomic<bool> jobsOff{false};           // JobsFx.h
+    std::atomic<bool> pagesOff{false};          // PageFx.h; the bits of the next one are all in use
+    std::atomic<int> rewritesOff{0};            // parts of GameRewriteFx.h turned off (bits, -1 = all)
+    std::atomic<bool> shaderTextLimit{true};     // little memory: the engine keeps less unpacked shader text (WorldFx.cpp)
     std::atomic<bool> hookDraws{true};          // HUD exclusion + depth capture
     std::atomic<bool> renderEvent{true};        // Unity calls us after the world camera (else: guess from UI shaders)
     std::atomic<bool> bloom{false};
@@ -98,9 +100,6 @@ struct Config {
     std::atomic<bool> depthEffects{true};
     std::atomic<float> cameraNear{0.3f};
     std::atomic<float> cameraFar{500.0f};
-
-    std::atomic<bool> stats{false};      // a stats line in the system log every 5 s
-    std::atomic<bool> debugFiles{false}; // diagnostic files: textures/replaced_log.txt, world_status.txt, world_dump.txt
 
     std::atomic<int> colorDepth{32};
     std::atomic<int> msaa{4};
@@ -157,8 +156,6 @@ struct Config {
     std::atomic<bool> forceReload{false}, reloadSettings{false};
 
     std::atomic<float> lastFps{0};
-    std::atomic<float> lastGpuMs{-1};
-    std::atomic<float> lastCpuMs{0};
 
     std::mutex lock;
     std::string preset = "clarity";
@@ -191,6 +188,8 @@ bool threadNameIs(const char *name);
 bool hookFunction(void *address, void *replacement, void **orig, const char *what);
 void *findSymbol(const char *library, const char *name);
 
+void startParallelDrawing();  // ParallelFx.cpp
+bool parallelDrawing();
 void installEglConfigHooks();
 void installTextureHooks();
 void installRenderHooks();
@@ -201,6 +200,7 @@ void installRenderTargetHooks();
 // the call themselves (the caller must then not call the original).
 void installTextureReplaceHooks();
 bool textureReplaceActive();
+bool texturesReplaced();  // at least one texture is a bigger one from textures/replace
 void texReplaceMaterialize(unsigned int texture);
 bool texReplaceIsReplaced(unsigned int texture);
 void texReplaceAfterTexImage2D(GLenumFx target, int level, int internal, int w, int h, const void *data, bool screenSized);
@@ -216,6 +216,11 @@ bool repairFramebuffer(int fbo);
 void startUnityTweaks();
 bool unityScriptsRunning();
 void startDetectorHooks();
+void startSkinningFix();  // SkinningFx.cpp
+void startCoreSpread();   // CoresFx.cpp
+void coresGameThread();   // called from the game thread / the drawing thread
+void coresDrawThread();
+void startBigFileFix();  // 32-bit: files over 2 GB (BigFileFx.cpp)
 void startWorldTweaks();
 void worldTick();  // called once per game frame from CController.Update (WorldFx hooks it)
 int addonsVersion();  // another number whenever addonsSnapshot has something new
@@ -230,11 +235,17 @@ void captureDepthNow();
 constexpr int kEventWorldDone = 0, kEventOpaqueDone = 1;
 void onWorldCameraEvent(int eventId);  // render thread, from Unity's command buffers
 bool runEarlyHaze(int fbo, int x, int y, int width, int height);
+// Zone fog correction is not one of the effects: it works with them switched off.
+bool earlyHazeWorking();
 bool frameUsedRenderEvent();
 
 bool depthTrackingActive();
 bool effectAlreadyProcessed();
 void renderHooksEndFrame();
+void installJoined(uintptr_t unity);
+void noteBuffersDeleted(int count, const unsigned *buffers);  // for JoinFx.h, from whoever holds the hook
+void noteBufferWritten(unsigned target);
+bool dietSeesBuffers();
 int drawsSinceDepthClear(int fbo);
 void captureDepthBeforeClear(int fbo, int sceneDraws);
 
@@ -255,22 +266,9 @@ unsigned textureStorageGeneration();
 // framebuffer. Always 0 when that can't be seen (hooks off).
 unsigned renderTargetGeneration();
 
-// Freeze recorder (FreezeLog.cpp)
-enum FreezeKind { kFreezeEffects, kFreezeTextures, kFreezeMips, kFreezeLimits, kFreezeAddons, kFreezeKinds };
-void freezeAdd(int kind, double seconds);
-void freezeNewTexture();
-void freezeSwapBegin();               // drawing thread, just before the frame is shown
-void freezeSwapDone(double seconds);  // ... and how long showing it took
-void freezeGameTick(long long heapUsed, int scriptCleanups);  // game thread, once per frame
-void freezeAssetCleanup(uintptr_t caller);  // the game asked Unity to unload unused assets
-std::string gameMethodAt(uintptr_t address);  // "Class.Method" for an address in the game's code (WorldFx.cpp)
-void freezeFlush();
-struct FreezeTimer {
-    int kind;
-    double start = nowSec();
-    explicit FreezeTimer(int k) : kind(k) {}
-    ~FreezeTimer() { freezeAdd(kind, nowSec() - start); }
-};
+bool lowMemoryDevice();       // under 4 GB (TextureDiet.cpp)
+void installTextureDiet();
+void dietStorage(unsigned target, int &levels, unsigned format, int &w, int &h);
 void setRenderHooksBusy(bool busy);
 
 // Performance page (Perf.cpp): what each addon and graphics setting costs, measured while the page is open.

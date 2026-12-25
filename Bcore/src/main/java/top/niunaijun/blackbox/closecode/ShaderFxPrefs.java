@@ -8,7 +8,6 @@ import java.net.URLDecoder;
 import java.util.Map;
 import java.util.TreeMap;
 
-import top.niunaijun.blackbox.utils.Slog;
 
 /**
  * Unity PlayerPrefs (the game's saved settings) live in the guest app's private
@@ -19,7 +18,6 @@ import top.niunaijun.blackbox.utils.Slog;
  * Only the game's own settings store is touched; nothing in memory is changed.
  */
 final class ShaderFxPrefs {
-    private static final String TAG = "ShaderFx";
     static final File DUMP = new File(ShaderFxFiles.DIR, "playerprefs.txt");
     static final File OVERRIDES = new File(ShaderFxFiles.DIR, "playerprefs_override.txt");
 
@@ -32,8 +30,7 @@ final class ShaderFxPrefs {
                     Context.MODE_PRIVATE);
             int changed = applyOverrides(prefs);
             dump(prefs, changed);
-        } catch (Throwable t) {
-            Slog.w(TAG, "playerprefs: " + t);
+        } catch (Throwable ignored) {
         }
     }
 
@@ -72,7 +69,6 @@ final class ShaderFxPrefs {
                 }
             }
             if (storedKey == null) {
-                Slog.w(TAG, "playerprefs override: no key " + key + " (start the game once so it saves it)");
                 continue;
             }
             Object current = all.get(storedKey);
@@ -83,9 +79,7 @@ final class ShaderFxPrefs {
                 else if (current instanceof Boolean) editor.putBoolean(storedKey, Boolean.parseBoolean(value));
                 else editor.putString(storedKey, java.net.URLEncoder.encode(value, "UTF-8"));
                 changed++;
-                Slog.i(TAG, "playerprefs override: " + key + " " + current + " -> " + value);
-            } catch (Throwable t) {
-                Slog.w(TAG, "playerprefs override " + key + "=" + value + " rejected: " + t);
+            } catch (Throwable ignored) {
             }
         }
         if (changed > 0) editor.commit();

@@ -28,11 +28,8 @@ constexpr int kReloadCheckInterval = 30;
 constexpr int kMaxConsecutiveFailures = 30;
 constexpr double kStatsIntervalSec = 5.0;
 constexpr int kBloomLevels = 6;
-constexpr int kTimerQueries = 4;
 
 enum TextureUnit { kUnitScene = 0, kUnitBloom = 1, kUnitDepth = 2, kUnitLut = 3, kUnitAo = 4, kUnitSky = 5, kUnitFogStep = 6, kUnitCount = 7 };
-enum Stage { kStageCapture = 0, kStageBloom, kStageAo, kStageFinal, kStageCount };
-const char *kStageNames[kStageCount] = {"capture", "bloom", "ao", "final"};
 
 const char *kVertexShader = R"(#version 300 es
 layout(location = 0) in vec2 aPos;
@@ -466,7 +463,6 @@ struct FxState {
     // targetFormats' last answer. Asking makes the drawing thread wait for the GPU driver to catch up.
     struct { GLint fbo = -1; unsigned generation = 0; GLenum color = 0, depth = 0; bool withDepth = false; double until = 0; } target;
     bool targetRemembered = false;  // this frame's formats weren't asked for
-    int statsAsked = 0;
     int nextFormat = 0;
     SmaaState smaa;
     bool enhanced = false;
@@ -506,6 +502,8 @@ struct FxState {
     GLuint hazeProgram = 0;
     GLint hazeDepth = -1, hazeStep = -1, hazeClip = -1, hazeTint = -1;
     bool hazeBroken = false, hazeDone = false, loggedHaze = false;
+    bool fogPass = false;  // inside runEarlyHaze, which needs the depth even with the (depth) effects off
+    double hazeAt = 0;     // last time the early haze was drawn
     int hazeFbo = -1;
     GLuint hazeStepTexture = 0;
     ZoneFog hazeFog{};
@@ -540,7 +538,6 @@ struct FxState {
     bool depthCapturedThisFrame = false;
     bool depthFromInvalidate = false;
     int depthSnapshotFbo = -1, depthSnapshotDraws = 0;
-    int statsSnapshotFrames = 0;
     int consecutiveFailures = 0;
 
     int loadedGeneration = -1;
@@ -549,7 +546,7 @@ struct FxState {
     long configMtime = -2;
     int framesSinceCheck = 0;
 
-    double startTime = 0, statsStart = 0, statsFxTime = 0;
+    double startTime = 0, statsStart = 0;
     double lastSkyTime = 0;
     float frameNear = 0.3f, frameFar = 500.0f;
     int clipSource=0;
@@ -558,18 +555,7 @@ struct FxState {
     int lastSceneFbo=-1;
     double lastSceneAt=0, lastFogAt=0;
     ZoneFog visualFog{};
-    int statsEventFrames = 0;
-    int statsFrames = 0, statsUiSplits = 0, statsDepthFrames = 0;
-    bool timerSupported = false;
-    GLuint timers[kTimerQueries][kStageCount] = {};
-    bool timerPending[kTimerQueries][kStageCount] = {};
-    bool slotBusy[kTimerQueries] = {};
-    bool timingThisFrame = false;
-    int timerIndex = 0;
-    double gpuTimeSum = 0;
-    int gpuTimeSamples = 0;
-    double stageSum[kStageCount] = {};
-    int stageSamples[kStageCount] = {};
+    int statsFrames = 0;
     bool loggedActive = false;
 };
 
@@ -588,11 +574,6 @@ thread_local bool gInSwap = false;
 EGLBoolean (*orig_eglSwapBuffers)(EGLDisplay, EGLSurface) = nullptr;
 EGLBoolean (*orig_eglSwapBuffersWithDamageKHR)(EGLDisplay, EGLSurface, EGLint *, EGLint) = nullptr;
 
-PFNGLGENQUERIESEXTPROC pGenQueries = nullptr;
-PFNGLBEGINQUERYEXTPROC pBeginQuery = nullptr;
-PFNGLENDQUERYEXTPROC pEndQuery = nullptr;
-PFNGLGETQUERYOBJECTUIVEXTPROC pGetQueryUiv = nullptr;
-PFNGLGETQUERYOBJECTUI64VEXTPROC pGetQueryUi64v = nullptr;
 
 
 GLuint compile(GLenum type, const std::string &src, std::string &error) {
@@ -641,7 +622,6 @@ GLuint link(const std::string &fragSource, std::string &error) {
 GLuint linkInternal(const char *source, const char *what) {
     std::string error;
     GLuint program = link(source, error);
-    if (!program) LOGE("internal %s shader failed: %s", what, error.c_str());
     return program;
 }
 
@@ -830,7 +810,7 @@ bool zoneDepth() {
 }
 
 bool useDepth() {
-    return config().enabled && config().depthEffects && (gFx.needsDepth || zoneDepth());
+    return gFx.fogPass || (config().enabled && config().depthEffects && (gFx.needsDepth || zoneDepth()));
 }
 
 void loadPreset(const std::string &name) {
@@ -891,7 +871,6 @@ void loadPreset(const std::string &name) {
     std::string error;
     GLuint program = link(fragSource, error);
     if (!program) {
-        LOGE("preset '%s' failed to compile, keeping previous shader:\n%s", name.c_str(), error.c_str());
         writeFile(path("last_error.txt"), "Preset: " + name + "\n\n" + error);
         if (gFx.program == 0) {
             gFx.program = link(std::string(kFragmentHeader) + kDefaultPresets[0].source, error);
@@ -909,10 +888,7 @@ void loadPreset(const std::string &name) {
         gFx.activePreset = name;
         readPresetAoSettings(source);
         planPasses(source);
-        LOGI("pipeline: known=%d depth=%d sky=%d mip consumer=%d bloom consumer=%d",
-             gFx.knownPreset, gFx.needsDepth, gFx.needsSky, gFx.needsMips, gFx.needsBloom);
         unlink(path("last_error.txt").c_str());
-        LOGI("loaded preset '%s'", name.c_str());
     }
     if (gFx.program) cacheUniforms();
 }
@@ -928,7 +904,6 @@ void loadLut(const std::string &name) {
     if (name.empty()) return;
     std::string text;
     if (!readFile(path(name), text)) {
-        LOGW("LUT '%s' not found", name.c_str());
         return;
     }
     int size = 0;
@@ -942,7 +917,6 @@ void loadLut(const std::string &name) {
         if (line.compare(0, 11, "LUT_3D_SIZE") == 0) {
             size = atoi(line.c_str() + 11);
             if (size < 2 || size > 128) {
-                LOGW("LUT '%s' has unsupported size %d", name.c_str(), size);
                 return;
             }
             data.reserve((size_t) size * size * size * 3);
@@ -957,7 +931,6 @@ void loadLut(const std::string &name) {
         }
     }
     if (size == 0 || data.size() != (size_t) size * size * size * 3) {
-        LOGW("LUT '%s' is malformed (%zu values)", name.c_str(), data.size() / 3);
         return;
     }
     UploadState upload;
@@ -971,7 +944,6 @@ void loadLut(const std::string &name) {
     glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
     gFx.lutSize = (float) size;
-    LOGI("loaded LUT '%s' (%d^3)", name.c_str(), size);
 }
 
 // The settings files live on /sdcard, a FUSE filesystem: a stat() there can take milliseconds
@@ -992,7 +964,6 @@ void *fileWatcher(void *) {
         gWatchConfig = mtimeOf(path("config.txt"));
         gWatchPreset = preset.empty() ? -2 : mtimeOf(path(preset + ".frag"));
         gWatchLut = lut.empty() ? -1 : mtimeOf(path(lut));
-        freezeFlush();
         sleep(1);
     }
     return nullptr;
@@ -1055,14 +1026,11 @@ void readSurfaceFormat() {
         eglGetConfigAttrib(display, cfg, EGL_SAMPLES, &gFx.surfSamples);
     }
     gFx.surfaceKnown = true;
-    LOGI("window surface: R%d A%d depth %d stencil %d samples %d", gFx.surfRed, gFx.surfAlpha,
-         gFx.surfDepth, gFx.surfStencil, gFx.surfSamples);
 }
 
 bool initResources() {
     const char *version = reinterpret_cast<const char *>(glGetString(GL_VERSION));
     if (version == nullptr || strstr(version, "OpenGL ES 3") == nullptr) {
-        LOGE("unsupported GL context (%s), effect disabled", version ? version : "null");
         return false;
     }
     UploadState upload;
@@ -1146,18 +1114,6 @@ bool initResources() {
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, zero8);
         }
         t.width = t.height = 1;
-    }
-    const char *ext = reinterpret_cast<const char *>(glGetString(GL_EXTENSIONS));
-    if (ext && strstr(ext, "GL_EXT_disjoint_timer_query")) {
-        pGenQueries = (PFNGLGENQUERIESEXTPROC) eglGetProcAddress("glGenQueriesEXT");
-        pBeginQuery = (PFNGLBEGINQUERYEXTPROC) eglGetProcAddress("glBeginQueryEXT");
-        pEndQuery = (PFNGLENDQUERYEXTPROC) eglGetProcAddress("glEndQueryEXT");
-        pGetQueryUiv = (PFNGLGETQUERYOBJECTUIVEXTPROC) eglGetProcAddress("glGetQueryObjectuivEXT");
-        pGetQueryUi64v = (PFNGLGETQUERYOBJECTUI64VEXTPROC) eglGetProcAddress("glGetQueryObjectui64vEXT");
-        if (pGenQueries && pBeginQuery && pEndQuery && pGetQueryUiv && pGetQueryUi64v) {
-            pGenQueries(kTimerQueries * kStageCount, &gFx.timers[0][0]);
-            gFx.timerSupported = true;
-        }
     }
     gFx.startTime = gFx.statsStart = nowSec();
     return true;
@@ -1245,13 +1201,12 @@ void targetFormats(GLint fbo, GLenum &color, GLenum &depth) {
     const unsigned generation = renderTargetGeneration();
     const double now = nowSec();
     gFx.targetRemembered = generation && known.fbo == fbo && known.generation == generation &&
-                           known.withDepth == useDepth() && now < known.until;
+                           (known.withDepth || !useDepth()) && now < known.until;
     if (gFx.targetRemembered) {
         color = known.color;
         depth = known.depth;
         return;
     }
-    gFx.statsAsked++;
     AttachmentInfo c = readAttachment(GL_COLOR_ATTACHMENT0);
     color = c.internal && transferFormat(c.internal, f, t) ? c.internal : GL_RGBA8;
     depth = 0;
@@ -1292,7 +1247,6 @@ bool allocateColor(Target &t, GLint width, GLint height, bool mips, GLenum inter
     glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.texture, 0);
     GLenum status = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
     if (status != GL_FRAMEBUFFER_COMPLETE) {
-        LOGE("scene framebuffer incomplete (0x%x)", status);
         return false;
     }
     t.width = width;
@@ -1339,7 +1293,6 @@ bool ensureDepthTarget(GLint width, GLint height, GLenum internal) {
     glDrawBuffers(1, &none);
     GLenum status = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
     if (status != GL_FRAMEBUFFER_COMPLETE) {
-        LOGE("depth framebuffer incomplete (0x%x), depth effects unavailable", status);
         gFx.depthBroken = true;
         return false;
     }
@@ -1484,7 +1437,6 @@ void runSpatialAA() {
         }
         gFx.fxaaFormat = gFx.sceneFormat;
         gFx.fxaaHasMips = gFx.sceneHasMips;
-        LOGI("Spatial AA output %dx%d, mips=%d", t.width, t.height, gFx.sceneHasMips);
     }
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t.fbo);
     glViewport(0, 0, t.width, t.height);
@@ -1493,7 +1445,6 @@ void runSpatialAA() {
             std::swap(s,t);
             return;
         }
-        LOGW("SMAA unavailable, falling back to FXAA");
         gFx.smaa.failed = true;
         releaseSmaaTargets(gFx.smaa);
         for (auto &p : gFx.smaa.passes) if (p.program) glDeleteProgram(p.program);
@@ -1512,7 +1463,6 @@ void runSpatialAA() {
     drawFullscreen();
     GLenum err = glGetError();
     if (err != GL_NO_ERROR) {
-        LOGE("fxaa pass failed (0x%x), fxaa disabled for this context", err);
         gFx.fxaaBroken = true;
         return;
     }
@@ -1543,7 +1493,6 @@ void runTaa() {
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t.fbo);
             glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.texture, 0);
             if (glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
-                LOGE("temporal aa framebuffer incomplete, disabled for this context");
                 gFx.taaBroken = true;
                 return;
             }
@@ -1552,7 +1501,6 @@ void runTaa() {
         }
         gFx.taaFormat = internal;
         gFx.taaValid = false;
-        LOGI("temporal aa enabled at %dx%d (strength %.2f)", s.width, s.height, strength);
     }
     Target &prev = gFx.taa[gFx.taaIndex];
     Target &next = gFx.taa[gFx.taaIndex ^ 1];
@@ -1578,7 +1526,6 @@ void runTaa() {
     glBlitFramebuffer(0, 0, next.width, next.height, 0, 0, s.width, s.height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
     GLenum err = glGetError();
     if (err != GL_NO_ERROR) {
-        LOGE("temporal aa pass failed (0x%x), disabled for this context", err);
         gFx.taaBroken = true;
         gFx.taaValid = false;
         return;
@@ -1708,7 +1655,6 @@ bool runAo(bool depthValid) {
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gFx.ao.fbo);
         glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gFx.ao.texture, 0);
         if (glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
-            LOGE("AO target incomplete, ambient occlusion disabled");
             glDeleteProgram(gFx.aoProgram);
             gFx.aoProgram = 0;
             return false;
@@ -1744,13 +1690,10 @@ void captureDepth(GLint fbo, GLint x, GLint y, GLint w, GLint h, GLenum internal
     }
     GLenum err = glGetError();
     if (err != GL_NO_ERROR && gFx.targetRemembered) {  // the game changed its target unseen: ask again next time
-        LOGW("depth capture from fbo %d failed (0x%x) with a remembered format", fbo, err);
         gFx.target.until = 0;
         return;
     }
     if (err != GL_NO_ERROR) {
-        LOGE("depth capture from fbo %d (format 0x%x) failed (0x%x), depth effects unavailable",
-             fbo, internal, err);
         gFx.depthBroken = true;
         return;
     }
@@ -1758,68 +1701,6 @@ void captureDepth(GLint fbo, GLint x, GLint y, GLint w, GLint h, GLenum internal
     // later camera can overwrite the uniforms on the same framebuffer.
     gFx.capturedClip=projectionForDepth(fbo);
     gFx.depthCapturedThisFrame = true;
-}
-
-void collectTimers() {
-    for (int slot = 0; slot < kTimerQueries; slot++) {
-        if (!gFx.slotBusy[slot]) continue;
-        bool ready = true;
-        for (int s = 0; s < kStageCount && ready; s++) {
-            if (!gFx.timerPending[slot][s]) continue;
-            GLuint available = 0;
-            pGetQueryUiv(gFx.timers[slot][s], GL_QUERY_RESULT_AVAILABLE_EXT, &available);
-            ready = available != 0;
-        }
-        if (!ready) continue;
-        GLint disjoint = 0;
-        glGetIntegerv(GL_GPU_DISJOINT_EXT, &disjoint);
-        double frameTotal = 0;
-        for (int s = 0; s < kStageCount; s++) {
-            if (!gFx.timerPending[slot][s]) continue;
-            GLuint64 ns = 0;
-            pGetQueryUi64v(gFx.timers[slot][s], GL_QUERY_RESULT_EXT, &ns);
-            if (!disjoint) {
-                gFx.stageSum[s] += ns / 1e6;
-                gFx.stageSamples[s]++;
-                frameTotal += ns / 1e6;
-            }
-            gFx.timerPending[slot][s] = false;
-        }
-        if (!disjoint) {
-            gFx.gpuTimeSum += frameTotal;
-            gFx.gpuTimeSamples++;
-        }
-        gFx.slotBusy[slot] = false;
-    }
-}
-
-void beginFrameTiming() {
-    gFx.timingThisFrame = false;
-    if (!gFx.timerSupported || !config().stats || gPerfOn) return;  // the Performance page has its own queries
-    collectTimers();
-    if (gFx.slotBusy[gFx.timerIndex]) return;
-    gFx.slotBusy[gFx.timerIndex] = true;
-    gFx.timingThisFrame = true;
-}
-
-void beginStage(Stage s) {
-    if (!gFx.timingThisFrame) return;
-    pBeginQuery(GL_TIME_ELAPSED_EXT, gFx.timers[gFx.timerIndex][s]);
-    gFx.timerPending[gFx.timerIndex][s] = glGetError() == GL_NO_ERROR;
-}
-
-void endStage(Stage s) {
-    if (!gFx.timingThisFrame || !gFx.timerPending[gFx.timerIndex][s]) return;
-    pEndQuery(GL_TIME_ELAPSED_EXT);
-}
-
-void endFrameTiming() {
-    if (!gFx.timingThisFrame) return;
-    bool any = false;
-    for (int s = 0; s < kStageCount; s++) any |= gFx.timerPending[gFx.timerIndex][s];
-    if (!any) gFx.slotBusy[gFx.timerIndex] = false;
-    gFx.timerIndex = (gFx.timerIndex + 1) % kTimerQueries;
-    gFx.timingThisFrame = false;
 }
 
 bool ensureContext() {
@@ -1871,7 +1752,7 @@ ZoneFog smoothZone(ZoneFog f, double now) {
 bool chooseClip(bool depthValid, bool beforeUi, GLint fbo, double start) {
     auto clip=depthValid ? gFx.capturedClip : ClipPlanes{};
     int source=clip.nearZ>0 ? 1 : 0;
-    if (!source && depthValid && zoneDepth() && beforeUi) {
+    if (!source && depthValid && (gFx.fogPass || zoneDepth()) && beforeUi) {
         std::lock_guard<std::mutex> guard(cameraLock);
         if (sceneCamera.clip.nearZ>0 && start-sceneCamera.at<0.35) {
             clip=sceneCamera.clip;
@@ -1893,7 +1774,6 @@ bool chooseClip(bool depthValid, bool beforeUi, GLint fbo, double start) {
     gFx.frameFar=fromGame ? clip.farZ : config().cameraFar.load();
     if (!gFx.loggedClipSource && fromGame) {
         gFx.loggedClipSource = true;
-        LOGI("depth effects use the game's camera clip planes (camera_near/camera_far are a fallback)");
     }
     return fromGame;
 }
@@ -1925,8 +1805,6 @@ void processFrame(bool beforeUi, GLint fbo, GLint rx, GLint ry, GLint width, GLi
         setRenderHooksBusy(false);
         return;
     }
-    beginFrameTiming();
-    beginStage(kStageCapture);
 
     glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
     GLenum colorFormat = GL_RGBA8, depthFormat = 0;
@@ -1934,8 +1812,6 @@ void processFrame(bool beforeUi, GLint fbo, GLint rx, GLint ry, GLint width, GLi
     if (fbo != gFx.lastTargetFbo || width != gFx.lastTargetWidth) {
         gFx.lastTargetFbo = fbo;
         gFx.lastTargetWidth = width;
-        LOGI("effect target: fbo %d %dx%d at %d,%d | colour 0x%x depth 0x%x | %s", fbo, width, height,
-             rx, ry, colorFormat, depthFormat, beforeUi ? "before HUD" : "at swap");
     }
 
     // Half-resolution bloom uses implicit LOD when sampling the scene.
@@ -1951,8 +1827,6 @@ void processFrame(bool beforeUi, GLint fbo, GLint rx, GLint ry, GLint width, GLi
     GLenum err = glGetError();
     if (err == GL_INVALID_FRAMEBUFFER_OPERATION && fbo != 0 && repairFramebuffer(fbo)) {
         gFx.scene.width = gFx.scene.height = 0;
-        endStage(kStageCapture);
-        endFrameTiming();
         saved.restore();
         setRenderHooksBusy(false);
         return;
@@ -1960,14 +1834,10 @@ void processFrame(bool beforeUi, GLint fbo, GLint rx, GLint ry, GLint width, GLi
     if (!ok || err != GL_NO_ERROR) {
         gFx.target.until = 0;
         gFx.consecutiveFailures++;
-        LOGE("frame capture failed (0x%x) %dx%d, attempt %d", err, width, height, gFx.consecutiveFailures);
         if (gFx.consecutiveFailures >= kMaxConsecutiveFailures) {
-            LOGE("frame capture paused, retrying in two seconds");
             gFx.retryCaptureAt = nowSec() + 2.0;
         }
         gFx.scene.width = gFx.scene.height = 0;
-        endStage(kStageCapture);
-        endFrameTiming();
         saved.restore();
         setRenderHooksBusy(false);
         return;
@@ -1976,9 +1846,8 @@ void processFrame(bool beforeUi, GLint fbo, GLint rx, GLint ry, GLint width, GLi
 
     bool useSnapshot = beforeUi && gFx.depthSnapshotFbo == fbo && gFx.depthCapturedThisFrame &&
                        drawsSinceDepthClear(fbo) < gFx.depthSnapshotDraws;
-    if (gFx.hazeDone && gFx.hazeFbo == fbo && gFx.depthCapturedThisFrame) {}  // runEarlyHaze has this depth already
-    else if (useSnapshot) gFx.statsSnapshotFrames++;
-    else if (beforeUi || !gFx.depthFromInvalidate) captureDepth(fbo, rx, ry, width, height, depthFormat);
+    const bool hazeHasIt = gFx.hazeDone && gFx.hazeFbo == fbo && gFx.depthCapturedThisFrame;  // runEarlyHaze has this depth already
+    if (!hazeHasIt && !useSnapshot && (beforeUi || !gFx.depthFromInvalidate)) captureDepth(fbo, rx, ry, width, height, depthFormat);
     bool depthValid = useDepth() && gFx.depthCapturedThisFrame && !gFx.depthBroken;
 
     chooseClip(depthValid, beforeUi, fbo, start);
@@ -1998,20 +1867,13 @@ void processFrame(bool beforeUi, GLint fbo, GLint rx, GLint ry, GLint width, GLi
         glBindTexture(GL_TEXTURE_2D, gFx.scene.texture);
         glGenerateMipmap(GL_TEXTURE_2D);
     }
-    endStage(kStageCapture);
 
     if (bloom) {
         PerfScope perfBloom(kPerfBloom, kPerfGpu);
-        beginStage(kStageBloom);
         bloom = runBloom();
-        endStage(kStageBloom);
     }
     if (gFx.needsSky) runSky(depthValid);
-    beginStage(kStageAo);
     bool ao = runAo(depthValid);
-    endStage(kStageAo);
-
-    beginStage(kStageFinal);
     ZoneFog f;
     if (beforeUi && depthValid && zoneDepth()) {
         std::lock_guard<std::mutex> guard(zoneFogMutex);
@@ -2074,21 +1936,11 @@ void processFrame(bool beforeUi, GLint fbo, GLint rx, GLint ry, GLint width, GLi
         PerfScope perfFinal(kPerfLook, kPerfGpu);
         drawFullscreen();
     }
-    endStage(kStageFinal);
-
-    endFrameTiming();
     saved.restore();
     setRenderHooksBusy(false);
-
-    freezeAdd(kFreezeEffects, nowSec() - start);
-    gFx.statsFxTime += nowSec() - start;
-    if (beforeUi) gFx.statsUiSplits++;
-    if (depthValid) gFx.statsDepthFrames++;
     if (!gFx.loggedActive) {
         char name[17] = {0};
         prctl(PR_GET_NAME, name, 0, 0, 0);
-        LOGI("effect active on '%s', %dx%d, %s", name, width, height,
-             reinterpret_cast<const char *>(glGetString(GL_RENDERER)));
         gFx.loggedActive = true;
     }
 }
@@ -2121,8 +1973,6 @@ void updateHeatGuard() {
     if (next != level) {
         c.thermalLevel = next;
         c.generation++;
-        LOGW("heat guard: battery %.1fC -> level %d (%s)", temp, next,
-             next == 0 ? "full settings" : next == 1 ? "45 fps" : "30 fps, AO off");
     }
 }
 
@@ -2133,7 +1983,6 @@ void markLaunchHealthy() {
     if (gLaunchHealthy.exchange(true)) return;
     unlink(path(".launch_pending").c_str());
     writeFile(path(".launch_failures"), "0");
-    LOGI("launch healthy (20 s of rendering)%s", config().safeMode ? " - still in safe mode until you leave it" : "");
 }
 
 void endFrame() {
@@ -2143,37 +1992,9 @@ void endFrame() {
     double elapsed = now - gFx.statsStart;
     if (elapsed >= kStatsIntervalSec && gFx.statsStart > 0) {
         config().lastFps = (float) (gFx.statsFrames / elapsed);
-        config().lastGpuMs = gFx.gpuTimeSamples ? (float) (gFx.gpuTimeSum / gFx.gpuTimeSamples) : -1.0f;
-        config().lastCpuMs = (float) (gFx.statsFxTime * 1000.0 / std::max(gFx.statsFrames, 1));
         updateHeatGuard();
-        if (config().stats) {
-            int n = std::max(gFx.statsFrames, 1);
-            if (gFx.visualFog.mode>0) LOGI("fog applied %.0f %.1f..%.1f clip %.4f..%.1f source %d",
-                gFx.visualFog.mode,gFx.visualFog.start,gFx.visualFog.end,gFx.frameNear,gFx.frameFar,gFx.clipSource);
-            char stages[160] = {0};
-            size_t len = 0;
-            for (int s = 0; s < kStageCount; s++) {
-                if (!gFx.stageSamples[s]) continue;
-                len += snprintf(stages + len, sizeof(stages) - len, "%s%s %.2f", len ? ", " : "", kStageNames[s],
-                                gFx.stageSum[s] / gFx.stageSamples[s]);
-            }
-            LOGI("stats: %.1f fps | effect %s '%s' | cpu %.2f ms gpu %.2f ms (%s) | before-HUD %d%% (event %d%%) depth %d%% (saved %d%%) "
-                 "| target asked for %d times | lut %s | battery %.1fC heat level %d",
-                 gFx.statsFrames / elapsed, config().enabled ? "ON" : "OFF", gFx.activePreset.c_str(),
-                 gFx.statsFxTime * 1000.0 / n,
-                 gFx.gpuTimeSamples ? gFx.gpuTimeSum / gFx.gpuTimeSamples : -1.0, stages,
-                 gFx.statsUiSplits * 100 / n, gFx.statsEventFrames * 100 / n, gFx.statsDepthFrames * 100 / n, gFx.statsSnapshotFrames * 100 / n,
-                 gFx.statsAsked, gFx.lut ? gFx.loadedLut.c_str() : "none", config().batteryTemp.load(), config().thermalLevel.load());
-        }
         gFx.statsStart = now;
-        gFx.statsEventFrames = gFx.statsAsked = 0;
-        gFx.statsFrames = gFx.statsUiSplits = gFx.statsDepthFrames = gFx.statsSnapshotFrames = 0;
-        gFx.statsFxTime = gFx.gpuTimeSum = 0;
-        gFx.gpuTimeSamples = 0;
-        for (int s = 0; s < kStageCount; s++) {
-            gFx.stageSum[s] = 0;
-            gFx.stageSamples[s] = 0;
-        }
+        gFx.statsFrames = 0;
     }
     gFx.processedThisFrame = false;
     gFx.hazeDone = false;
@@ -2185,10 +2006,9 @@ void endFrame() {
 
 void onSwap() {
     if (!isUnityThread()) return;
-    freezeSwapBegin();
+    coresDrawThread();
     if (textureReplaceActive()) {
         setRenderHooksBusy(true);
-        FreezeTimer timer(kFreezeMips);
         PerfScope perf(kPerfTextures, kPerfGpu);
         texReplaceFlushMips();  // mipmaps for textures the game rendered into this frame
         setRenderHooksBusy(false);
@@ -2201,7 +2021,6 @@ void onSwap() {
         eglQuerySurface(display, surface, EGL_HEIGHT, &height);
         processFrame(false, 0, 0, 0, width, height);
     }
-    if (frameUsedRenderEvent()) gFx.statsEventFrames++;
     renderHooksEndFrame();
     if (gFx.context != EGL_NO_CONTEXT) endFrame();
     perfFrameEnd();
@@ -2211,9 +2030,7 @@ EGLBoolean my_eglSwapBuffers(EGLDisplay display, EGLSurface surface) {
     if (gInSwap) return orig_eglSwapBuffers(display, surface);
     gInSwap = true;
     onSwap();
-    double start = nowSec();
     EGLBoolean result = orig_eglSwapBuffers(display, surface);
-    freezeSwapDone(nowSec() - start);
     gInSwap = false;
     return result;
 }
@@ -2222,16 +2039,22 @@ EGLBoolean my_eglSwapBuffersWithDamageKHR(EGLDisplay display, EGLSurface surface
     if (gInSwap) return orig_eglSwapBuffersWithDamageKHR(display, surface, rects, nRects);
     gInSwap = true;
     onSwap();
-    double start = nowSec();
     EGLBoolean result = orig_eglSwapBuffersWithDamageKHR(display, surface, nullptr, 0);
-    freezeSwapDone(nowSec() - start);
     gInSwap = false;
     return result;
 }
 
 }
 
+bool earlyHazeWorking() {
+    return tFxState && !tFxState->failed && !tFxState->hazeBroken && tFxState->hazeAt > 0 && nowSec() - tFxState->hazeAt < 1.0;
+}
+
 bool depthTrackingActive() {
+    // the early haze needs the camera's clip planes, also with the effects off
+    if (config().zoneFogFix && config().renderEvent && zoneFogActive &&
+        (!tFxState || (!tFxState->processedThisFrame && !tFxState->hazeDone && !tFxState->hazeBroken && !tFxState->failed)))
+        return true;
     return config().enabled && config().depthEffects &&
            (!tFxState || (!tFxState->processedThisFrame && (tFxState->needsDepth || zoneDepth()) && !tFxState->failed));
 }
@@ -2246,8 +2069,8 @@ void runEffectBeforeUi(int fbo, int x, int y, int width, int height) {
 
 // Render thread, between the solid scenery and everything see-through. True: the haze is on the picture.
 bool runEarlyHaze(int fbo, int x, int y, int width, int height) {
-    if (gFx.processedThisFrame || !ensureContext() || gFx.hazeDone || gFx.hazeBroken || !config().depthEffects ||
-        !zoneDepth() || width <= 0 || height <= 0)
+    if (gFx.processedThisFrame || !ensureContext() || gFx.hazeDone || gFx.hazeBroken || !config().zoneFogFix ||
+        !zoneFogActive || width <= 0 || height <= 0)
         return false;
     const double start = nowSec();
     ZoneFog f;
@@ -2261,6 +2084,7 @@ bool runEarlyHaze(int fbo, int x, int y, int width, int height) {
     saved.save(2);
     while (glGetError() != GL_NO_ERROR) {}
     bool ok = false;
+    gFx.fogPass = true;
     if (!gFx.hazeProgram) {
         GLuint p = gFx.hazeProgram = linkInternal(kHazeShader, "haze");
         gFx.hazeBroken = !p;
@@ -2304,22 +2128,20 @@ bool runEarlyHaze(int fbo, int x, int y, int width, int height) {
             GLenum err = glGetError();
             ok = err == GL_NO_ERROR;
             if (!ok) {
-                LOGE("early haze failed (0x%x), using the late haze", err);
                 gFx.hazeBroken = true;
             }
             gFx.hazeDone = true;  // the fog state advanced: processFrame must not advance it again
             gFx.hazeFbo = fbo;
             gFx.hazeFog = f;
             gFx.hazeStepTexture = step;
+            if (ok) gFx.hazeAt = start;
             if (ok && !gFx.loggedHaze) {
                 gFx.loggedHaze = true;
-                LOGI("early haze: on, fbo %d %dx%d, before names and other see-through things", fbo, width, height);
             }
         }
     }
+    gFx.fogPass = false;
     saved.restore();
-    freezeAdd(kFreezeEffects, nowSec() - start);
-    gFx.statsFxTime += nowSec() - start;
     return ok;
 }
 
@@ -2341,11 +2163,6 @@ void captureDepthBeforeClear(int fbo, int sceneDraws) {
     gFx.depthCapturedThisFrame = false;
     if (depthFormat) captureDepth(fbo, 0, 0, width, height, depthFormat);
     if (gFx.depthCapturedThisFrame) {
-        static int logs = 0;
-        if (logs < 5) {
-            logs++;
-            LOGI("scene depth saved before a mid-frame depth clear on fbo %d (%d draws)", fbo, sceneDraws);
-        }
         gFx.depthSnapshotFbo = fbo;
         gFx.depthSnapshotDraws = sceneDraws;
     } else {
@@ -2380,7 +2197,6 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_top_niunaijun_blackbox_closecode_ShaderFxNative_toggle(JNIEnv *, jclass) {
     bool enabled = !fx::config().enabled.load();
     fx::config().enabled = enabled;
-    LOGI("toggled %s", enabled ? "ON" : "OFF");
     return enabled;
 }
 
@@ -2392,7 +2208,6 @@ Java_top_niunaijun_blackbox_closecode_ShaderFxNative_nextPreset(JNIEnv *env, jcl
     std::string next = (it == presets.end() || it + 1 == presets.end()) ? presets.front() : *(it + 1);
     fx::setPreset(next);
     fx::config().enabled = true;
-    LOGI("switching to preset '%s'", next.c_str());
     return env->NewStringUTF(next.c_str());
 }
 
@@ -2409,8 +2224,7 @@ Java_top_niunaijun_blackbox_closecode_ShaderFxNative_isEnabled(JNIEnv *, jclass)
 extern "C" JNIEXPORT jstring JNICALL
 Java_top_niunaijun_blackbox_closecode_ShaderFxNative_stats(JNIEnv *env, jclass) {
     char buf[200];
-    snprintf(buf, sizeof(buf), "%.1f;%.2f;%.2f;%d;%.1f;%d;%d;%d;%d;%d;%d;%d;%d", fx::config().lastFps.load(), fx::config().lastGpuMs.load(),
-             fx::config().lastCpuMs.load(),
+    snprintf(buf, sizeof(buf), "%.1f;%d;%.1f;%d;%d;%d;%d;%d;%d;%d;%d", fx::config().lastFps.load(),
              fx::config().thermalGuard ? fx::config().thermalLevel.load() : 0, fx::config().batteryTemp.load(),
              fx::config().particleSources.load(), fx::config().particleMatches.load(),
              fx::config().particleRejects.load(), fx::config().particleDraws.load(),
@@ -2498,11 +2312,13 @@ Java_top_niunaijun_blackbox_closecode_ShaderFxNative_addonSelectMember(JNIEnv *,
 __attribute__((constructor)) static void shaderfx_init() {
     fx::installDefaults();
     fx::loadConfig();
+    fx::startBigFileFix();
+    fx::startSkinningFix();
+    fx::startParallelDrawing();
+    fx::startCoreSpread();
 
     fx::config().safeMode = false;  // safe mode removed: hooks are controlled by the hook_* settings
     if (fx::config().safeMode) {
-        LOGW("SAFE MODE: engine, render-target and texture hooks are not installed "
-             "(see Download/ShaderFx/safe_mode)");
     } else {
         // Each hook group can be switched off on its own (config hook_*), e.g. on an emulator
         // where one of them is unstable, without falling back to full safe mode.
@@ -2510,10 +2326,8 @@ __attribute__((constructor)) static void shaderfx_init() {
         if (fx::config().hookTextures) fx::installTextureHooks();
         fx::installRenderTargetHooks();     // also carries the texture-upload hooks
         fx::installTextureReplaceHooks();  // needs the render-target hooks above
+        fx::installTextureDiet();
         if (fx::config().hookDraws) fx::installRenderHooks();
-        LOGI("hook groups: egl %d textures %d render_targets %d draws %d | texture replacement %d",
-             (int) fx::config().hookEgl, (int) fx::config().hookTextures, (int) fx::config().hookRenderTargets,
-             (int) fx::config().hookDraws, (int) fx::textureReplaceActive());
         fx::startUnityTweaks();
         fx::startDetectorHooks();  // game anti-cheat detector hooks
         fx::startWorldTweaks();  // draw limits; independent of the Unity engine tweaks

@@ -47,7 +47,6 @@ EGLConfig findReplacement(EGLDisplay display, EGLConfig original) {
     EGLConfig candidates[64];
     EGLint count = 0;
     if (!eglChooseConfig(display, query, candidates, 64, &count) || count == 0) {
-        LOGW("no %d-bit/%dx config available, keeping the game's config", wantColor ? 32 : 16, targetSamples);
         return original;
     }
     EGLConfig best = nullptr;
@@ -67,10 +66,6 @@ EGLConfig findReplacement(EGLDisplay display, EGLConfig original) {
         }
     }
     if (best) {
-        LOGI("EGL config upgrade: R%d A%d samples %d -> R%d A%d samples %d (depth %d stencil %d)",
-             r, attrib(display, original, EGL_ALPHA_SIZE), samples,
-             attrib(display, best, EGL_RED_SIZE), attrib(display, best, EGL_ALPHA_SIZE),
-             attrib(display, best, EGL_SAMPLES), depth, stencil);
         return best;
     }
     return original;
@@ -97,8 +92,6 @@ EGLSurface my_eglCreateWindowSurface(EGLDisplay d, EGLConfig c, EGLNativeWindowT
     EGLConfig replaced = maybeReplace(d, c);
     EGLSurface surface = orig_eglCreateWindowSurface(d, replaced, w, attribs);
     if (surface == EGL_NO_SURFACE && replaced != c) {
-        LOGE("window surface with upgraded config failed (0x%x), retrying with the game's config",
-             eglGetError());
         surface = orig_eglCreateWindowSurface(d, c, w, attribs);
     }
     return surface;
@@ -112,7 +105,6 @@ EGLSurface my_eglCreatePbufferSurface(EGLDisplay d, EGLConfig c, const EGLint *a
 
 void installEglConfigHooks() {
     if (config().colorDepth < 24 && config().msaa <= 1) {
-        LOGI("colour/MSAA upgrade disabled in config");
         return;
     }
     hookFunction(findSymbol("libEGL.so", "eglCreateContext"), (void *) my_eglCreateContext,

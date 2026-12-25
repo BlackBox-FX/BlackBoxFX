@@ -309,7 +309,7 @@ static const char *kDefaultConfig = R"(# ShaderFx settings - most changes apply 
 packages=auto
 
 # ---- post-processing ----
-enabled=1
+enabled=0
 particle_fx=0
 particle_strength=80
 particle_flow=1
@@ -334,10 +334,6 @@ camera_near=0.3
 camera_far=500
 # Needed for depth of field and haze colour; 0 saves a little GPU time.
 mipmaps=1
-# Log FPS and the effect's CPU/GPU cost every 5 seconds (adb logcat -s ShaderFx).
-stats=0
-# Diagnostic files (textures/replaced_log.txt, world_status.txt, world_dump.txt). Troubleshooting only.
-debug_files=0
 # Keep Unity games on OpenGL ES (the effects and HD textures need it; Vulkan would skip them).
 force_gles=1
 
@@ -438,7 +434,6 @@ Writing your own preset
     }
 
 Performance
-  The log line "stats:" shows fps and the effect's CPU/GPU time per frame.
   Clarity is the lightest. Enhanced adds optional SMAA and depth-aware contact shading.
   bloom=0, depth_effects=0 and msaa=0 each save GPU time.
 )";

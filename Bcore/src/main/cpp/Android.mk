@@ -67,8 +67,12 @@ LOCAL_SRC_FILES := ShaderFx/ShaderFx.cpp \
     ShaderFx/RenderHooks.cpp \
     ShaderFx/RenderTargetFx.cpp \
     ShaderFx/UnityFx.cpp \
+    ShaderFx/TextureDiet.cpp \
+    ShaderFx/BigFileFx.cpp \
+    ShaderFx/SkinningFx.cpp \
+    ShaderFx/ParallelFx.cpp \
+    ShaderFx/CoresFx.cpp \
     ShaderFx/DetectorFx.cpp \
-    ShaderFx/FreezeLog.cpp \
     ShaderFx/Perf.cpp \
     ShaderFx/TextureReplace.cpp \
     ShaderFx/WorldFx.cpp

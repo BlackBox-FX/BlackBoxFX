@@ -76,8 +76,7 @@ final class ShaderFxFiles {
         WORKER.execute(() -> {
             try {
                 r.run();
-            } catch (Throwable t) {
-                android.util.Log.w("ShaderFx", "settings task failed: " + t);
+            } catch (Throwable ignored) {
             }
         });
     }

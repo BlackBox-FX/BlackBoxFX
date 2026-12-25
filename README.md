@@ -10,11 +10,12 @@ BlackBox FX is a virtual space app (no root required): you add apps to it from y
 | **HUD-aware** | Effects are applied before the game draws its interface, so menus and text stay crisp |
 | **Rendering upgrades** | 32-bit colour instead of 16-bit, MSAA, 16x anisotropic + trilinear texture filtering |
 | **Unity settings** | Frame-rate cap above 30 fps, longer shadow distance, more per-pixel lights (optional) |
-| **In-game menu** | 3-finger tap opens a settings panel: presets, frame rate, every shader value as a slider, live FPS / GPU time / battery temperature |
+| **In-game menu** | 3-finger tap opens a settings panel: presets, frame rate, every shader value as a slider, live FPS, what each part costs |
 | **Heat guard** | Steps the frame rate down automatically when the battery gets warm |
-| **Safe mode** | If a game keeps closing right after launch (for example after a game update), ShaderFx falls back to its simplest mode by itself |
+| **Celtic Heroes, faster** | Quicker versions of some of the game's own systems, with the same picture: characters drawn in fewer pieces, animation spread over the processor cores, a much faster read of the game database on the loading screen, smaller textures on devices with little memory |
+| **Celtic Heroes, addons** | Nameplates, damage meter, party frames, aggro, boss timers and roll checks |
 
-ShaderFx only changes what is drawn on **your** screen. It does not read or change game memory, game logic or network traffic. No game files are included in this repository or its releases.
+Everything happens on **your** device. The effects only change the picture. For Celtic Heroes, BlackBox FX also reads and changes the running game in memory: for the view distance, the addons and the faster versions of its systems. These are made for game version 6.17.0; the parts that check the game's code leave it alone when it is another version. No game files are included in this repository or its releases.
 
 > **Use at your own risk.** Many online games' terms of service forbid modifying the game client, whatever the modification does. Check the rules of any game you use this with. This project is not affiliated with or endorsed by any game developer or publisher.
 
@@ -25,7 +26,7 @@ Get the APK from the [Releases](../../releases) page (`arm64-v8a` for almost all
 ## Using ShaderFx
 
 1. Open BlackBox FX and add a game from your installed apps.
-2. Launch the game from BlackBox FX. ShaderFx switches on automatically for Unity games.
+2. Launch the game from BlackBox FX. ShaderFx loads automatically for Unity games. The effects are off until you switch them on; view distance, zone fog correction, frame rate and the addons don't depend on them.
 3. In game:
    * **3-finger tap**: open / close the settings menu
    * **4-finger tap**: effects on / off (quick before/after comparison)
@@ -35,16 +36,13 @@ Settings and shaders live in `Download/ShaderFx/` on the phone and are reloaded 
 | File | Purpose |
 |---|---|
 | `config.txt` | All settings, including `packages=` (`auto` = every Unity game, or a list of package names) |
-| `*.frag` | Presets (GLSL ES 3.00). Bundled: `beautiful`, `cinematic`, `vivid`, `clarity`, `debug_depth`. Write your own; `README.txt` in the folder documents the inputs |
+| `*.frag` | Presets (GLSL ES 3.00). Bundled: `enhanced`, `beautiful`, `cinematic`, `vivid`, `clarity`, `debug_depth`. Write your own; `README.txt` in the folder documents the inputs |
 | `*.cube` | Colour LUTs (Adobe/Resolve 3D LUT format) |
 | `last_error.txt` | Appears if a preset fails to compile (the previous shader keeps running) |
-| `safe_mode` | Present while safe mode is on; delete it or use the menu to leave safe mode |
-
-Logs: `adb logcat -s ShaderFx` shows what was applied, plus FPS and per-stage GPU timings every 5 seconds.
 
 ### Requirements and limits
 
-* Android 7.0+ (tested on Android 16, Adreno 730). arm64 recommended.
+* Android 7.0+ (tested on Android 16, Adreno 730). arm64 recommended; 32-bit devices work too.
 * Unity games using OpenGL ES 3. Games rendering with Vulkan are not supported yet.
 * Some Unity engine options may not exist in a given game (engine code stripping); ShaderFx skips those.
 

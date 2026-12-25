@@ -61,18 +61,6 @@ public class Entry {
         }
     }
 
-    // Logs (and remembers) the game version, so a game update shows up clearly in the log.
-    private static void noteGameVersion(String packageName, String version) {
-        File file = new File(ShaderFxFiles.DIR, ".version_" + packageName);
-        String previous = ShaderFxFiles.read(file);
-        if (previous != null && !previous.trim().equals(version)) {
-            top.niunaijun.blackbox.utils.Slog.w(TAG, packageName + " was updated: " + previous.trim() + " -> " + version);
-        } else {
-            top.niunaijun.blackbox.utils.Slog.d(TAG, packageName + " version " + version);
-        }
-        ShaderFxFiles.write(file, version);
-    }
-
     public static void attach() {
         BlackBoxCore.get().addAppLifecycleCallback(new AppLifecycleCallback() {
             @Override
@@ -82,14 +70,11 @@ public class Entry {
                 if (isShaderFxPackage(packageName, context != null ? context.getClassLoader() : null)) {
                     if (packageName.equals(processName)) {  // the game's main process only
                         String version = context != null ? gameVersion(context, packageName) : "unknown";
-                        noteGameVersion(packageName, version);
                         ShaderFxLaunchGuard.onLaunch(packageName, version);
                     }
                     try {
                         System.loadLibrary("shaderfx");
-                        top.niunaijun.blackbox.utils.Slog.d(TAG, "Loaded shaderfx for " + packageName + " (" + processName + ")");
-                    } catch (Throwable t) {
-                        top.niunaijun.blackbox.utils.Slog.e(TAG, "Failed to load shaderfx for " + packageName, t);
+                    } catch (Throwable ignored) {  // the game runs on without ShaderFx
                     }
                 }
             }

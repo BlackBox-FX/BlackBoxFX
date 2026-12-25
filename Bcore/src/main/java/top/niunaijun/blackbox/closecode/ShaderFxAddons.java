@@ -33,7 +33,6 @@ import java.util.Map;
  * timer, class-coloured bars, "rank. name" left, "total (dps, %)" right). Drawn by our own code.
  */
 final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
-    private static final String TAG = "ShaderFxAddons";
 
     static void attach(Activity activity) {
         try {
@@ -44,8 +43,7 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
             }
             content.addView(new ShaderFxAddons(activity), new ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        } catch (Throwable t) {
-            android.util.Log.w(TAG, "could not attach the addons overlay: " + t);
+        } catch (Throwable ignored) {  // the game runs on without the overlay
         }
     }
 
@@ -886,8 +884,15 @@ final class ShaderFxAddons extends View implements Choreographer.FrameCallback {
     }
 
     // Effect icons: Download/ShaderFx/icons/status/<IconId>.png (saved from the player's own game the
-    // first time each is needed, see WorldFx.cpp captureIcon), loaded once each and kept.
-    private final android.util.SparseArray<android.graphics.Bitmap> icons = new android.util.SparseArray<>();
+    // first time each is needed, see WorldFx.cpp captureIcon), loaded once each; the ones not
+    // shown for longest are let go beyond a few MB (the files stay).
+    private final android.util.LruCache<Integer, android.graphics.Bitmap> icons =
+            new android.util.LruCache<Integer, android.graphics.Bitmap>((int) Math.min(24L << 20, Math.max(4L << 20, Runtime.getRuntime().maxMemory() / 32))) {
+                @Override
+                protected int sizeOf(Integer id, android.graphics.Bitmap b) {
+                    return b.getAllocationByteCount();
+                }
+            };
     private final android.util.SparseLongArray noIcon = new android.util.SparseLongArray();  // id -> when it was missing
     private final android.graphics.Rect iconSrc = new android.graphics.Rect();
     private final Paint iconPaint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.ANTI_ALIAS_FLAG);

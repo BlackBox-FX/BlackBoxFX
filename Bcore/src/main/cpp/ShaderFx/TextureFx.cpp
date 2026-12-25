@@ -35,22 +35,14 @@ float maxAniso() {
     glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &v);
     if (glGetError() == GL_NO_ERROR && v >= 1.0f) {
         tMaxAniso = v;
-        const char *ext = reinterpret_cast<const char *>(glGetString(GL_EXTENSIONS));
-        LOGI("anisotropic filtering: max x%.0f (extension %s)", v,
-             ext && strstr(ext, "GL_EXT_texture_filter_anisotropic") ? "listed" : "not listed");
     }
     return tMaxAniso > 0 ? tMaxAniso : 1.0f;
 }
 
-std::atomic<int> gAnisoApplied{0};
-
 float wantedAniso() {
     int a = config().anisotropy.load();
     if (a <= 1) return 0;
-    float v = std::min((float) a, maxAniso());
-    int n = ++gAnisoApplied;
-    if (n == 1 || n == 100 || n == 1000) LOGI("anisotropic x%.0f applied to %d mipmapped textures so far", v, n);
-    return v;
+    return std::min((float) a, maxAniso());
 }
 
 bool isMipmapFilter(GLint f) {
@@ -144,7 +136,6 @@ void hookAll(const char *name, void *replacement, void **orig, int &spare) {
 
 void installTextureHooks() {
     if (config().anisotropy <= 1 && !config().trilinear) {
-        LOGI("texture filtering upgrade disabled in config");
         return;
     }
     int spare = 0;

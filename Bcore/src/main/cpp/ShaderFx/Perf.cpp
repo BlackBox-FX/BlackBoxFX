@@ -40,7 +40,6 @@ thread_local bool tSampling = false, tFirstSync = false;
 thread_local int tGpuPart = -1, tParticleDraws = 0, tParticlesTimed = 0, tParticleStep = 1, tParticleTurn = 0;
 thread_local double tGpuSince = 0, tNextSample = 0, tRoundTrip = 0, tParticleScale = 1;
 thread_local double tFrameGpu[kPerfParts];
-std::atomic<float> gRoundTripMs{0};
 
 struct Queries {
     EGLContext context = EGL_NO_CONTEXT;
@@ -75,7 +74,6 @@ void useContext() {
         }
     }
     gMethod = tQ.supported ? 1 : 2;
-    LOGI("performance page: GPU time %s", tQ.supported ? "from timer queries" : "by waiting for the GPU in a few frames");
 }
 
 double waitForGpu() {
@@ -102,7 +100,6 @@ void gpuSwitch(int part) {
         tFirstSync = false;
         double a = waitForGpu(), b = waitForGpu();
         tRoundTrip = std::min(a - now, b - a);
-        gRoundTripMs = (float) (tRoundTrip * 1000);
         now = b;
     }
     tGpuPart = part;
@@ -268,7 +265,7 @@ std::string perfSnapshot() {
     part(fx && c.temporalAa > 0, kPerfTaa, "taa", "Temporal smoothing", true);
     part(fx && c.bloom, kPerfBloom, "bloom", "Bloom", true);
     part(fx && c.depthEffects, kPerfDepth, "depth", "Depth effects", true);
-    part(fx && c.depthEffects && c.zoneFogFix, kPerfFog, "fog", "Zone fog correction", true);
+    part(c.zoneFogFix, kPerfFog, "fog", "Zone fog correction", true);
     part(fx && c.particles, kPerfParticles, "particles", "Enhanced particles", true);
     part(c.textureReplace, kPerfTextures, "textures", "HD textures", true);
     part(c.worldTweaks, kPerfWorld, "world", "View distance and crowds", false);
@@ -279,8 +276,6 @@ std::string perfSnapshot() {
     part(c.addonAggro && (c.aggroPlates || c.aggroParty), kPerfAggro, "aggro", "Aggro", false);
     part(c.addonNameplates || c.addonMeter || c.addonParty || c.addonTimer, kPerfShared, "shared",
          "Shared by the addons", false);
-    if (c.stats) LOGI("performance page: %d of %d frames measured, asking takes %.3f ms\n%s", sampled, frames,
-                    gRoundTripMs.load(), out.c_str());
     return out;
 }
 

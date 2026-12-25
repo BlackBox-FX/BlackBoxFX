@@ -14,7 +14,6 @@ struct LinkedParticle {
     GLint lookOut=-1, rampOut=-1;
     // Why an effect shader is left alone: 1 depth texture (soft particles), 2 other inputs, 3 other layout, 4 other names.
     signed char skip=0;
-    bool skipLogged=false;
     // Copies of what Unity uploaded. Asking the driver for them costs a round trip per value on an emulator.
     GLfloat m[16]{}, v[16]{}, stIn[4]{}, tintIn[4]={1,1,1,1};
     GLint sampler=-1, fogOut=-1;

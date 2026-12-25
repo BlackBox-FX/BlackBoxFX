@@ -1,6 +1,7 @@
 #include "Common.h"
 #include "DefaultShaders.h"
 
+#include <climits>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -97,7 +98,8 @@ void writeFile(const std::string &file, const std::string &content) {
 long mtimeOf(const std::string &file) {
     struct stat st{};
     if (stat(file.c_str(), &st) != 0) return -1;
-    return (long) st.st_mtim.tv_sec * 1000L + st.st_mtim.tv_nsec / 1000000L;
+    // Milliseconds, never negative (that means "no such file"): where long has 32 bits only the lower part fits.
+    return (long) (((int64_t) st.st_mtim.tv_sec * 1000 + st.st_mtim.tv_nsec / 1000000) & LONG_MAX);
 }
 
 void *findSymbol(const char *library, const char *name) {
@@ -106,31 +108,63 @@ void *findSymbol(const char *library, const char *name) {
     return handle ? dlsym(handle, name) : nullptr;
 }
 
+#if defined(__arm__)
+// 32-bit: Dobby writes 8 bytes (10 at a Thumb address that isn't a multiple of 4). Unity has functions that are a
+// single 4-byte jump (Application.set_targetFrameRate): hooking one destroys the start of the function after it, and
+// the game crashes on start (seen on a Galaxy Tab A SM-T510). True: the function ends before the hook would.
+static bool tooShortToHook(const void *address) {
+    const uintptr_t at = (uintptr_t) address;
+    if (!(at & 1)) {  // ARM: always jumping away in the first of the two instructions?
+        const uint32_t insn = *(const uint32_t *) at;
+        return (insn & 0xFF000000u) == 0xEA000000u ||   // b
+               (insn & 0xFFFFFFF0u) == 0xE12FFF10u ||   // bx
+               (insn & 0xFFFF8000u) == 0xE8BD8000u;     // pop {.., pc}
+    }
+    const uint16_t *code = (const uint16_t *) (at & ~(uintptr_t) 1);
+    const int need = ((uintptr_t) code & 2) ? 5 : 4;  // halfwords
+    for (int i = 0; i < need;) {
+        const uint16_t a = code[i];
+        const bool wide = (a & 0xF800) >= 0xE800;
+        const uint16_t b = wide ? code[i + 1] : 0;
+        const bool leaves = wide ? ((a & 0xF800) == 0xF000 && (b & 0xD000) == 0x9000) ||  // b.w
+                                   (a == 0xE8BD && (b & 0x8000))                          // pop.w {.., pc}
+                                 : (a & 0xF800) == 0xE000 ||                              // b
+                                   (a & 0xFF87) == 0x4700 ||                              // bx
+                                   (a & 0xFF00) == 0xBD00;                                // pop {.., pc}
+        i += wide ? 2 : 1;
+        if (leaves) return i < need;
+    }
+    return false;
+}
+#endif
+
 bool hookFunction(void *address, void *replacement, void **orig, const char *what) {
     static std::mutex hookLock;
     static std::set<void *> hooked;
     if (address == nullptr) return false;
     std::lock_guard<std::mutex> g(hookLock);
     if (hooked.count(address)) return false;
+#if defined(__arm__)
+    if (tooShortToHook(address)) {
+        return false;
+    }
+#endif
     // Dobby writes up to 16 bytes at the function but only makes the page it starts on writable.
     // A function within 16 bytes of a page end (seen on a Galaxy S21 FE, Android 14) then crashes
     // the game on start: make the next page writable too, and put it back after.
     const uintptr_t page = (uintptr_t) sysconf(_SC_PAGESIZE);
     const uintptr_t start = (uintptr_t) address & ~(page - 1), next = start + page;
     const bool spans = (uintptr_t) address + 16 > next;
-    if (spans && mprotect((void *) next, page, PROT_READ | PROT_WRITE | PROT_EXEC) != 0)
-        LOGE("hook %s at %p: next page not writable (%d)", what, address, errno);
+    if (spans) mprotect((void *) next, page, PROT_READ | PROT_WRITE | PROT_EXEC);
     const int rc = DobbyHook(address, replacement, orig);
     if (spans) {
         mprotect((void *) next, page, PROT_READ | PROT_EXEC);
         __builtin___clear_cache((char *) next, (char *) next + 16);
     }
     if (rc != 0) {
-        LOGE("failed to hook %s at %p", what, address);
         return false;
     }
     hooked.insert(address);
-    LOGI("hooked %s at %p", what, address);
     return true;
 }
 
@@ -143,6 +177,15 @@ std::string trim(const std::string &s) {
     return s.substr(b, e - b + 1);
 }
 
+int rewriteBits(const std::string &v) {  // "models,effects", "all"; same order as the Rewrite list in GameRewriteFx.h
+    static const char *names[] = {"models", "effects", "bones", "labels", "materials", "scenery", "cleanup", "touch", "entities",
+                                  "skills", "compass", "water", "loading", "time", "mobs", "network", "events", "deaths",
+                                  "icons", "countdown", "animation", "companions", "logs", "loadscreen", "rigid", "database", "background", "merge", "blending", "grabs", "poses", "joined"};
+    if (v.find("all") != std::string::npos) return -1;
+    int bits = 0;
+    for (int i = 0; i < 32; i++) if (v.find(names[i]) != std::string::npos) bits |= (int) (1u << i);
+    return bits;
+}
 bool parseBool(const std::string &v) {
     return v == "1" || v == "true" || v == "on" || v == "yes";
 }
@@ -243,6 +286,7 @@ void loadConfig() {
     std::string text;
     if (!readFile(path("config.txt"), text)) return;
     Config &c = config();
+    if (text.find("rewrites_off") == std::string::npos) { c.rewritesOff = 0; c.pagesOff = false; c.jobsOff = false; c.parallelOff = false; }  // the line is gone: all parts on again
     bool master = true, plates = true, party = false;
     size_t pos = 0;
     while (pos < text.size()) {
@@ -273,6 +317,12 @@ void loadConfig() {
         else if (key == "hook_egl") c.hookEgl = parseBool(v);
         else if (key == "hook_textures") c.hookTextures = parseBool(v);
         else if (key == "hook_render_targets") c.hookRenderTargets = parseBool(v);
+        else if (key == "spread_threads") c.spreadThreads = parseBool(v);
+        else if (key == "gpu_skinning") c.gpuSkinning = parseBool(v);
+        else if (key == "rewrites_off") { c.rewritesOff = rewriteBits(v); c.pagesOff = v.find("pages") != std::string::npos || v.find("all") != std::string::npos;
+                                           c.jobsOff = v.find("jobs") != std::string::npos || v.find("all") != std::string::npos;
+                                           c.parallelOff = v.find("parallel") != std::string::npos || v.find("all") != std::string::npos; }
+        else if (key == "shader_text_limit") c.shaderTextLimit = parseBool(v);
         else if (key == "hook_draws") c.hookDraws = parseBool(v);
         else if (key == "render_event") c.renderEvent = parseBool(v);
         else if (key == "bloom") c.bloom = parseBool(v);
@@ -287,8 +337,6 @@ void loadConfig() {
         else if (key == "depth_effects") c.depthEffects = parseBool(v);
         else if (key == "camera_near") c.cameraNear = f;
         else if (key == "camera_far") c.cameraFar = f;
-        else if (key == "stats") c.stats = parseBool(v);
-        else if (key == "debug_files") c.debugFiles = parseBool(v);
         else if (key == "color_depth") c.colorDepth = i;
         else if (key == "msaa") c.msaa = i;
         else if (key == "anisotropy") c.anisotropy = i;
@@ -359,9 +407,7 @@ static void upgradeEnhanced(const std::string &file, const std::string &previous
     if (mtimeOf(backup) < 0) writeFile(backup, previous);
     if (!readFile(backup, check) || check != previous) return;
     writeFile(tmp, source);
-    if (readFile(tmp, check) && check == source && rename(tmp.c_str(), file.c_str()) == 0)
-        LOGI("installed Enhanced revision 3; previous shader backed up");
-    else unlink(tmp.c_str());
+    if (!readFile(tmp, check) || check != source || rename(tmp.c_str(), file.c_str()) != 0) unlink(tmp.c_str());
 }
 
 void installDefaults() {
@@ -378,7 +424,6 @@ void installDefaults() {
                    existing.find("#version") == std::string::npos) {
             writeFile(file + ".bak", existing);
             writeFile(file, applyConstFloats(p.source, parseConstFloats(existing)));
-            LOGI("upgraded preset %s (tuned values kept)", p.name);
         }
     }
     if (mtimeOf(path("warm_film.cube")) < 0) {

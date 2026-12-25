@@ -192,9 +192,8 @@ std::unordered_set<std::string> &replacementsKtx() { static auto *s = new std::u
 std::unordered_set<std::string> &dumped() { static auto *s = new std::unordered_set<std::string>(); return *s; }        // keys already in textures/dump
 bool gInstalled = false;
 
-std::atomic<int> gSeen{0}, gDumpCount{0}, gReplacedCount{0}, gFailed{0};
+std::atomic<int> gDumpCount{0}, gReplacedCount{0};
 std::atomic<long long> gReplacedBytes{0};
-std::atomic<int> gAutoMipCount{0}, gRtMipRegens{0};
 
 // Drops what we know about `tex` and returns its replacement memory to the budget. gLock held.
 void forgetLocked(GLuint tex) {
@@ -218,7 +217,6 @@ bool isPow2(int v) { return v > 0 && (v & (v - 1)) == 0; }
 bool rtMipCandidate(int w, int h) {
     return isPow2(w) && isPow2(h) && std::min(w, h) >= 128 && std::max(w, h) <= 2048 && std::max(w, h) <= 2 * std::min(w, h);
 }
-std::map<GLenum, int> &formatCensus() { static auto *m = new std::map<GLenum, int>(); return *m; }
 
 thread_local bool tInside = false;  // our own GL calls must not re-enter the hooks
 
@@ -257,27 +255,6 @@ void scanDir(const std::string &dir, const char *ext, std::unordered_set<std::st
         }
     }
     closedir(d);
-}
-
-void noteFormat(GLenum f) {
-    int seen = ++gSeen;
-    {
-        std::lock_guard<std::mutex> g(gLock);
-        formatCensus()[f]++;
-    }
-    if (seen == 50 || seen % 500 == 0) {
-        std::string census;
-        {
-            std::lock_guard<std::mutex> g(gLock);
-            for (const auto &kv : formatCensus()) {
-                char buf[32];
-                snprintf(buf, sizeof(buf), " 0x%04x:%d", kv.first, kv.second);
-                census += buf;
-            }
-        }
-        LOGI("textures: %d uploads | dumped %d | replaced %d (%lld MB) | formats%s", seen, gDumpCount.load(),
-             gReplacedCount.load(), gReplacedBytes.load() >> 20, census.c_str());
-    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -399,31 +376,12 @@ void loadSkipList() {
         if (!line.empty() && line[0] != '#') skipList().push_back(line);
         s = e + 1;
     }
-    LOGI("texture replacement: %zu skip pattern(s) from replace_skip.txt", skipList().size());
 }
 
 bool skipped(const std::string &key) {
     for (const auto &p : skipList())
         if (key.find(p) != std::string::npos) return true;
     return false;
-}
-
-// textures/replaced_log.txt: every replacement this session, with the time (for finding which
-// HD textures a zone uses). Rewritten each launch.
-void logReplaced(const std::string &key, int w, int h, const char *kind) {
-    if (!config().debugFiles) return;  // diagnostics only (debug_files=1)
-    static FILE *f = nullptr;
-    static bool opened = false;
-    if (!opened) {
-        opened = true;
-        f = fopen((texDir() + "/replaced_log.txt").c_str(), "w");
-    }
-    if (!f) return;
-    time_t t = time(nullptr);
-    struct tm lt;
-    localtime_r(&t, &lt);
-    fprintf(f, "%02d:%02d:%02d %s %dx%d %s\n", lt.tm_hour, lt.tm_min, lt.tm_sec, key.c_str(), w, h, kind);
-    fflush(f);
 }
 
 bool hasReplacement(const std::string &key) {
@@ -434,25 +392,18 @@ bool hasReplacement(const std::string &key) {
 
 bool loadReplacement(const std::string &key, Image &img) {
     std::string file = replaceDir() + "/" + key + ".png";
-    double t0 = nowSec();
     int comp = 0;
     stbi_set_flip_vertically_on_load_thread(1);  // PNGs are upright; GL rows start at the bottom
     img.pixels = stbi_load(file.c_str(), &img.w, &img.h, &comp, 4);
     if (!img.pixels) {
-        if (gFailed++ < 20) LOGW("texture %s: could not read replacement (%s)", key.c_str(), stbi_failure_reason());
         return false;
     }
     long long bytes = (long long) img.w * img.h * 4 * 4 / 3;
     if (((gReplacedBytes.load() + bytes) >> 20) > config().textureBudgetMb.load()) {
-        if (gFailed++ < 20) LOGW("texture %s: skipped, texture_budget_mb (%d) reached", key.c_str(),
-                                 config().textureBudgetMb.load());
         return false;
     }
     img.bytes = bytes;
-    int n = ++gReplacedCount;
-    if (n <= 20 || n % 100 == 0) {
-        LOGI("texture %s replaced with %dx%d (%.0f ms)", key.c_str(), img.w, img.h, (nowSec() - t0) * 1000.0);
-    }
+    ++gReplacedCount;
     return true;
 }
 
@@ -543,15 +494,8 @@ bool hasAutoMip(GLuint tex) {
     return it != texStates().end() && it->second.autoMip;
 }
 
-void noteAutoMip(int w, int h, const char *how) {
-    int n = ++gAutoMipCount;
-    if (n <= 10 || n == 100 || n == 1000) LOGI("mipmaps generated for %dx%d texture (%s) - %d so far", w, h, how, n);
-}
-
 // Generates the chain for the texture bound to 	arget and switches it to trilinear filtering.
 void generateMips(GLenum target) {
-    static std::atomic<int> calls{0};
-    if (calls++ < 3) LOGI("generating mipmaps (call %d)...", calls.load());
     Guard guard;
     if (orig_glGenerateMipmap) orig_glGenerateMipmap(target);
     else glGenerateMipmap(target);
@@ -594,7 +538,6 @@ bool bc7Supported() {
     if (ok < 0) {
         const char *ext = (const char *) glGetString(GL_EXTENSIONS);
         ok = ext && strstr(ext, "GL_EXT_texture_compression_bptc") ? 1 : 0;
-        LOGI("BC7 texture replacements %s", ok ? "supported" : "not supported by this GPU");
     }
     return ok == 1;
 }
@@ -603,7 +546,6 @@ bool astcSupported() {
     if (ok < 0) {
         const char *ext = (const char *) glGetString(GL_EXTENSIONS);
         ok = ext && strstr(ext, "GL_KHR_texture_compression_astc_ldr") ? 1 : 0;
-        LOGI("ASTC texture replacements %s", ok ? "supported" : "not supported by this GPU");
     }
     return ok == 1;
 }
@@ -629,14 +571,9 @@ bool loadKtx(const std::string &key, Ktx &k) {
     auto u32 = [&](size_t off) { uint32_t v; memcpy(&v, &k.file[off], 4); return v; };
     k.internal = u32(28);
     if (k.file[0] != 0xAB || u32(12) != 0x04030201 || (k.internal != kBc7 && k.internal != kAstc)) {
-        if (gFailed++ < 20) LOGW("texture %s: .ktx is not BC7 or ASTC 4x4", key.c_str());
         return false;
     }
     if (k.internal == kBc7 ? !bc7Supported() : !astcSupported()) {
-        static std::atomic<int> told{0};
-        if (told++ == 0)
-            LOGW("this HD pack is %s, which this GPU can't use - install the %s pack", k.internal == kBc7 ? "BC7 (PC)" : "ASTC (phone)",
-                 k.internal == kBc7 ? "phone" : "PC");
         return false;
     }
     k.w = (int) u32(36);
@@ -653,14 +590,9 @@ bool loadKtx(const std::string &key, Ktx &k) {
         off += (size + 3) & ~3u;
     }
     if (((gReplacedBytes.load() + k.bytes) >> 20) > config().textureBudgetMb.load()) {
-        if (gFailed++ < 20) LOGW("texture %s: skipped, texture_budget_mb (%d) reached", key.c_str(),
-                                 config().textureBudgetMb.load());
         return false;
     }
-    int c = ++gReplacedCount;
-    if (c <= 20 || c % 100 == 0)
-        LOGI("texture %s replaced with %dx%d %s, %zu levels (%lld MB in use)", key.c_str(), k.w, k.h,
-             k.internal == kAstc ? "ASTC" : "BC7", k.levels.size(), gReplacedBytes.load() >> 20);
+    ++gReplacedCount;
     return true;
 }
 
@@ -693,8 +625,6 @@ bool uploadKtx(GLenum target, const Ktx &k, bool srgb, bool immutable) {
         else orig_glCompressedTexImage2D(target, l, fmt, w, h, 0, (GLsizei) k.levels[l].second, d);
         GLenum err = glGetError();
         if (err != GL_NO_ERROR) {
-            static std::atomic<int> warned{0};
-            if (warned++ < 10) LOGW("BC7 %dx%d: level %d (%dx%d) refused (0x%x) - stopping the chain there", k.w, k.h, l, w, h, err);
             break;
         }
         good++;
@@ -712,9 +642,7 @@ bool uploadKtx(GLenum target, const Ktx &k, bool srgb, bool immutable) {
 // (storage + data now set by us).
 bool handleLevel0(GLuint tex, GLenum target, int w, int h, GLenum internal, GLenum format, GLenum type,
                   const void *data, size_t size, int alignment, bool immutable, bool wantMips) {
-    FreezeTimer timer(kFreezeTextures);
     PerfScope perf(kPerfTextures);
-    noteFormat(format == 0 ? internal : (internal ? internal : format));
     uint64_t hash = hashBytes(static_cast<const uint8_t *>(data), size, ((uint64_t) w << 32) ^ h);
     std::string key = makeKey(hash, w, h, internal, format, type);
     if (config().textureDump) {
@@ -744,7 +672,6 @@ bool handleLevel0(GLuint tex, GLenum target, int w, int h, GLenum internal, GLen
         done = true;
     }
     if (!done) return false;
-    logReplaced(key, w, h, haveKtx && bytes && !havePng ? "bc7" : (haveKtx ? "bc7/png" : "png"));
     std::lock_guard<std::mutex> g(gLock);
     forgetLocked(tex);  // re-specified with new data: the old share goes back first
     gReplacedBytes += bytes;
@@ -840,11 +767,7 @@ void my_glTexSubImage2D(GLenum target, GLint level, GLint x, GLint y, GLsizei w,
         materialize(tex, target);
     }
     orig_glTexSubImage2D(target, level, x, y, w, h, format, type, data);
-    if (level == 0 && hasAutoMip(tex)) {
-        bool first = !s.autoMip;
-        generateMips(target);
-        if (first) noteAutoMip(s.width ? s.width : w, s.height ? s.height : h, "uploaded");
-    }
+    if (level == 0 && hasAutoMip(tex)) generateMips(target);
 }
 
 void my_glDeleteTextures(GLsizei n, const GLuint *textures) {
@@ -903,6 +826,7 @@ may not match another.
 }  // namespace
 
 bool textureReplaceActive() { return gInstalled; }
+bool texturesReplaced() { return gReplacedCount.load(std::memory_order_relaxed) > 0; }
 
 bool texReplaceIsReplaced(unsigned int texture) {
     return gInstalled && texture != 0 && (isReplaced(texture) || hasAutoMip(texture));
@@ -935,7 +859,6 @@ void texReplaceAfterTexImage2D(GLenumFx target, int level, int internal, int w, 
     }
     if (data) {
         generateMips(GL_TEXTURE_2D);
-        noteAutoMip(w, h, "uploaded");
     }
     // No data: a render target - its chain is generated when the game finishes drawing into it.
 }
@@ -993,7 +916,7 @@ void texReplaceFlushMips() {
         glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &oldFilter);
         while (glGetError() != GL_NO_ERROR) {}  // judge this texture by its own errors only
         generateMips(GL_TEXTURE_2D);
-        if (GLenum err = glGetError()) {
+        if (glGetError() != GL_NO_ERROR) {
             while (glGetError() != GL_NO_ERROR) {}
             // Without a chain a mipmap filter would make the texture incomplete (black).
             if (!hasAutoMip(t)) glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, oldFilter);
@@ -1001,23 +924,10 @@ void texReplaceFlushMips() {
             std::lock_guard<std::mutex> g(gLock);
             TexState &st = texStates()[t];
             st.mipFailed = true;
-            static int logs = 0;
-            if (logs++ < 20)
-                LOGI("no mipmaps on rendered texture %u (%dx%d format 0x%x): error 0x%x, not retried", t, st.width,
-                     st.height, st.internal, err);
             continue;
         }
-        bool first;
-        {
-            std::lock_guard<std::mutex> g(gLock);
-            TexState &st = texStates()[t];
-            first = !st.autoMip;
-            st.autoMip = true;
-        }
-        if (first) {
-            int n = ++gRtMipRegens;
-            if (n <= 5 || n == 50 || n == 500) LOGI("mipmaps on rendered texture %u (%d textures so far)", t, n);
-        }
+        std::lock_guard<std::mutex> g(gLock);
+        texStates()[t].autoMip = true;
     }
     glBindTexture(GL_TEXTURE_2D, (GLuint) previous);
     glActiveTexture((GLenum) active);
@@ -1025,7 +935,6 @@ void texReplaceFlushMips() {
 
 void installTextureReplaceHooks() {
     if (!config().textureReplace) {
-        LOGI("texture replacement disabled in config");
         return;
     }
     mkdir(texDir().c_str(), 0777);
@@ -1038,11 +947,9 @@ void installTextureReplaceHooks() {
     loadSkipList();
     scanDir(dumpDir(), ".ktx", dumped());
     if (!config().textureDump && replacements().empty() && replacementsKtx().empty()) {
-        LOGI("texture replacement: nothing in textures/replace and dumping is off, hooks not installed");
         return;
     }
     if (!rtOrigTexStorage2D() || !rtOrigTexImage2D()) {
-        LOGW("texture replacement unavailable (glTexStorage2D/glTexImage2D hooks missing)");
         return;
     }
     int spare = 0;
@@ -1055,13 +962,10 @@ void installTextureReplaceHooks() {
     hookAll("glGenerateMipmap", (void *) my_glGenerateMipmap, (void **) &orig_glGenerateMipmap, spare);
     if (!orig_glCompressedTexImage2D || !orig_glCompressedTexSubImage2D || !orig_glTexSubImage2D ||
         !orig_glDeleteTextures || !orig_glCopyTexSubImage2D || !orig_glGenerateMipmap) {
-        LOGW("texture replacement: some upload hooks failed, staying off");
         return;
     }
     if (config().textureDump) std::thread(dumpWorker).detach();
     gInstalled = true;
-    LOGI("texture replacement on: %zu compressed (BC7/ASTC) + %zu PNG replacement(s), dumping %s (%zu already dumped)",
-         replacementsKtx().size(), replacements().size(), config().textureDump ? "on" : "off", dumped().size());
 }
 
 // Called from RenderTargetFx's glTexStorage2D hook.
