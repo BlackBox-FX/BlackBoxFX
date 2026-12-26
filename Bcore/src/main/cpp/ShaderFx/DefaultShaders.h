@@ -313,6 +313,13 @@ enabled=0
 particle_fx=0
 particle_strength=80
 particle_flow=1
+show_particles_you=1
+show_particles_others=1
+show_particles_spells=1
+show_particles_other_spells=1
+show_particles_mob_spells=1
+show_particles_mounts=1
+show_particles_scenery=1
 # Any <name>.frag file in this folder can be used as a preset.
 preset=clarity
 bloom=0

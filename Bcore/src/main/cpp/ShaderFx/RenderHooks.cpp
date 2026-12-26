@@ -73,9 +73,10 @@ thread_local Hot tHot;
 #define tInHook (tHot.inHook)
 #define tDrawFbo (tHot.drawFbo)
 #define tDrawsSinceClear (tHot.drawsSinceClear)
-// Only the particle effect needs the blend and depth state at every draw. Without it the state is not followed, and
-// whoever wants it (the haze, once a frame) asks the driver. Decided once per frame.
+// The particle effect needs the blend and depth state at every draw, the haze once a frame (asking the driver for it is a
+// round trip each time). Without either the state is not followed. Decided once per frame.
 std::atomic<bool> gFollowState{true};
+std::atomic<bool> gParticleEffect{true};
 
 void (*orig_glBindFramebuffer)(GLenum, GLuint) = nullptr;
 void (*orig_glClear)(GLbitfield) = nullptr;
@@ -321,7 +322,8 @@ thread_local bool tFogOn = false;
 
 void decideFog() {
     const Config &c = config();
-    const bool follow = c.enabled && c.particles;
+    const bool particles = c.enabled && c.particles, follow = particles || (c.zoneFogFix && earlyHazeWorking());
+    gParticleEffect.store(particles, std::memory_order_relaxed);
     if (follow && !gFollowState.load(std::memory_order_relaxed)) { tState.known = 0; tCapsKnown = 0; }  // what was missed is unknown
     gFollowState.store(follow, std::memory_order_relaxed);
     tFogOn = c.zoneFogFix && (earlyHazeWorking() || (c.enabled && c.depthEffects && c.hudExclude));
@@ -332,13 +334,19 @@ void trackFogProgram(GLuint program) {
     if (!program) return;
     if (!tFogPrograms) tFogPrograms = new std::vector<FogProgram>();
     EGLContext ctx = eglGetCurrentContext();
-    if (ctx != tFogContext) { tFogPrograms->clear(); tFogContext = ctx; tState.known = 0; }
+    if (ctx != tFogContext) { tFogPrograms->clear(); tParticlePasses.clear(); tFogContext = ctx; tState.known = 0; }
     if (program >= tFogPrograms->size()) tFogPrograms->resize(program + 64);
     FogProgram &p = (*tFogPrograms)[program];
     if (!p.checked) {
         p.checked = true;
         p.ember = glGetUniformLocation(program,"bbfxEmber");
         if (p.ember<0) p.particle.inspect(program);
+        if (p.particle.program && gParticleEffect.load(std::memory_order_relaxed)) {  // now, not when it is first drawn
+            const bool was = tInHook;
+            tInHook = true;
+            p.particle.build();
+            tInHook = was;
+        }
         p.params = glGetUniformLocation(program, "unity_FogParams");
         p.color = glGetUniformLocation(program, "unity_FogColor");
     }
@@ -348,9 +356,7 @@ void trackFogProgram(GLuint program) {
 void my_glDeleteProgram(GLuint program) {
     // IDs are reused after a zone change: forget the old uniform locations.
     if (tFogPrograms && program < tFogPrograms->size() && eglGetCurrentContext()==tFogContext) {
-        GLuint extra=(*tFogPrograms)[program].particle.pass;
-        (*tFogPrograms)[program] = {};
-        if(extra) orig_glDeleteProgram(extra);
+        (*tFogPrograms)[program] = {};  // the effect's own program is shared: it stays
         if(linkedCurrent==program) linkedCurrent=0;
         if(skippedCurrent==program) skippedCurrent=0;
     }
@@ -530,11 +536,33 @@ void my_glUseProgram(GLuint program) {
 
 enum DrawKind { kPlain = 0, kBaseVertex, kInstanced, kArrays, kDrawKinds };
 thread_local unsigned tParticleChecks = 0;
-thread_local bool tAskDriver = false;  // the tracked state was wrong once: always ask from then on
+// The tracked state was wrong: ask the driver at every draw, until tracking was right again for long enough. Each time it
+// goes wrong that takes four times longer; the fourth time it stays with asking.
+thread_local bool tAskDriver = false;
+thread_local unsigned tTrackedRight = 0, tTrackedWrong = 0;
+
+void trackingFailed() {
+    tAskDriver = true;
+    tTrackedRight = 0;
+    ++tTrackedWrong;
+}
+void trackingChecked(bool right) {  // only while asking
+    if (!right) { tTrackedRight = 0; return; }
+    if (tTrackedWrong > 3 || ++tTrackedRight < 512u << 2 * (tTrackedWrong - 1)) return;
+    tAskDriver = false;
+    tParticleChecks = 0;
+    tCapsKnown = 0;
+    if (tFogPrograms) for (FogProgram &f : *tFogPrograms) f.particle.known = 0;  // may hold what was missed
+}
+void askState() {
+    const DrawState had = tState;
+    tState.query();
+    if (tAskDriver && had.known == DrawState::kAll) trackingChecked(tState.same(had));
+}
 
 template<class Draw> void drawParticle(DrawKind kind, GLenum mode, Draw draw) {
     countDraw(kind == kPlain || kind == kArrays);
-    if (!gFollowState.load(std::memory_order_relaxed)) return draw();  // no particle effect
+    if (!gParticleEffect.load(std::memory_order_relaxed)) return draw();
     if(tInHook || (!linkedCurrent && !skippedCurrent) || !tFogPrograms || mode!=GL_TRIANGLES || effectAlreadyProcessed()) return draw();
     Config &cfg=config();
     if(!cfg.enabled || !cfg.particles) return draw();
@@ -543,7 +571,7 @@ template<class Draw> void drawParticle(DrawKind kind, GLenum mode, Draw draw) {
     FogProgram &f=(*tFogPrograms)[linkedCurrent];
     LinkedParticle &p=f.particle;
     if(!p.program || p.failed) return draw();
-    if(tState.known!=DrawState::kAll || tAskDriver) tState.query();
+    if(tState.known!=DrawState::kAll || tAskDriver) askState();
     const DrawState was=tState;
     if(!was.blend || !was.depth || was.writes) return draw();
     int look=-1;
@@ -562,7 +590,12 @@ template<class Draw> void drawParticle(DrawKind kind, GLenum mode, Draw draw) {
     const double now=nowSec();
     tInHook=true;
     if(!p.pass && !p.build()) {tInHook=false;return draw();}
-    if(p.known!=p.wanted() || tAskDriver) p.query();
+    if(p.known!=p.wanted()) p.query();
+    else if(tAskDriver) {
+        const LinkedParticle had=p;
+        p.query();
+        if(!had.sameInputs(p)) tTrackedRight=0;
+    }
     if(p.sampler<0) glGetUniformiv(p.program,p.tex,&p.sampler);
     if(!tAskDriver && (++tParticleChecks & 511)==0) {  // now and then, compare with the driver
         DrawState real;
@@ -570,7 +603,8 @@ template<class Draw> void drawParticle(DrawKind kind, GLenum mode, Draw draw) {
         LinkedParticle copy=p;
         copy.query();
         if(!real.same(was) || !copy.sameInputs(p)) {
-            tAskDriver=true;
+            trackingFailed();
+            p.known=0;
             tState=real;
             tInHook=false;
             return draw();
@@ -762,14 +796,14 @@ GameState gameState() {
     if (!known || check) {
         const DrawState had = tState;
         const unsigned hadCaps = tCaps;
-        tState.query();
+        askState();
         tCaps = 0;
         for (int i = 0; i < GameState::kCaps; i++)
             if (glIsEnabled(kCapNames[i])) tCaps |= 1u << i;
         tCapsKnown = kAllCaps;
         if (check && (hadCaps != tCaps || had.src != tState.src || had.dst != tState.dst || had.sa != tState.sa ||
                       had.da != tState.da || had.eq != tState.eq || had.eqA != tState.eqA)) {
-            tAskDriver = true;
+            trackingFailed();
         }
     }
     GameState s{};

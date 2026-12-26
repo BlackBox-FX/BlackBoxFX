@@ -47,11 +47,17 @@ inline SceneCamera sceneCamera;
 inline std::mutex cameraLock;
 ClipPlanes projectionForDepth(int fbo);
 extern thread_local ZoneFog drawFog;
+// The even haze over the solid scenery is for bright linear fog only.
+inline bool hazeFor(const ZoneFog &f) { return f.mode == 1 && 0.299f * f.rgb[0] + 0.587f * f.rgb[1] + 0.114f * f.rgb[2] >= 0.5f; }
 inline std::mutex zoneFogMutex;
 inline ZoneFog zoneFog;
 inline std::atomic<bool> zoneFogActive{false};
 
+// Whose particles are drawn (HideFx.h), independent of the effects switch.
+enum ParticleGroup { kParticlesYou, kParticlesOthers, kParticlesSpells, kParticlesOtherSpells, kParticlesMobSpells, kParticlesMounts, kParticlesScenery, kParticleGroups };
+
 struct Config {
+    std::atomic<bool> showParticles[kParticleGroups]{{true}, {true}, {true}, {true}, {true}, {true}, {true}};
     std::atomic<int> linkedPrograms{0}, linkedLayouts{0}, linkedParticles{0};
     std::atomic<int> particleSources{0}, particleMatches{0}, particleRejects{0};
     std::atomic<int> particleDraws{0}, particleApplied{0};
@@ -87,6 +93,9 @@ struct Config {
     std::atomic<bool> gpuSkinning{true};        // characters bent into shape on the graphics chip (SkinningFx.cpp)
     std::atomic<bool> parallelOff{false};       // ParallelFx.cpp, read at the start
     std::atomic<bool> jobsOff{false};           // JobsFx.h
+    std::atomic<bool> particlesOff{false};      // RestFx.h
+    std::atomic<bool> batchOff{false};          // SkinningFx.cpp: characters bent one piece at a time again
+    std::atomic<bool> directOff{false};         // PageFx.h: parts with the very same material drawn together
     std::atomic<bool> pagesOff{false};          // PageFx.h; the bits of the next one are all in use
     std::atomic<int> rewritesOff{0};            // parts of GameRewriteFx.h turned off (bits, -1 = all)
     std::atomic<bool> shaderTextLimit{true};     // little memory: the engine keeps less unpacked shader text (WorldFx.cpp)
@@ -217,6 +226,7 @@ void startUnityTweaks();
 bool unityScriptsRunning();
 void startDetectorHooks();
 void startSkinningFix();  // SkinningFx.cpp
+void skinningTick();      // game thread: follows "batch" in rewrites_off while playing
 void startCoreSpread();   // CoresFx.cpp
 void coresGameThread();   // called from the game thread / the drawing thread
 void coresDrawThread();

@@ -188,7 +188,7 @@ void hookBlending() {
         uintptr_t unity = 0;
         xdl_iterate_phdr(unityAt, &unity, XDL_DEFAULT);
         if (unity) installJoined(unity);
-        if (unity && config().rewritesOff.load() != -1) installJobs(unity);
+        if (unity && config().rewritesOff.load() != -1) { installJobs(unity); installRest(unity); }
     }
     if (config().rewritesOff.load() == -1 || !wanted(kBlending)) return;
     struct { uint32_t at, size, crc; } const code[] = {  // blending, marks, both kinds of curves, the three setters' insides

@@ -5,6 +5,9 @@
 // the same place), same colour and all other settings, one size level, repeating, smooth, up to 512 pixels, corners
 // inside the texture. Everything else stays a part of its own. Pages are shared by characters that wear the same.
 // Included by MergeFx.h; "pages" in rewrites_off (config.txt) turns it off, also while playing.
+// Whatever is left after that and has the very same material as another part is drawn together with it as it is: no
+// texture is copied and no corner changed, so size, format, size levels and replaced textures don't matter, and it works
+// without the pages. "direct" in rewrites_off turns this off.
 constexpr int kGutter = 8, kMostPixels = 512;
 constexpr size_t kMostPageBytes = 24u << 20;
 struct PageShader { const char *name; const char *slots[3]; int n; };
@@ -21,6 +24,7 @@ struct {
     void *k2D = nullptr, *kInt = nullptr;
     int ids[5][3] = {};
     bool ok = false, asked = false;
+    bool direct = false;  // the triangles can be read and written: all that drawing together needs
 } gPg;
 struct Look {
     const PageShader *shader = nullptr;
@@ -39,6 +43,20 @@ size_t gPageBytes = 0;
 
 // A replaced texture has another size and format than the engine believes: copied by the engine's numbers it's garbage.
 bool pagesWanted() { return gPg.ok && !config().pagesOff.load(std::memory_order_relaxed) && !texturesReplaced(); }
+bool directWanted() { return gPg.direct && !config().directOff.load(std::memory_order_relaxed); }
+int joinMode() { return (pagesWanted() ? 1 : 0) | (directWanted() ? 2 : 0); }
+// Parts that are still alone and share a material, in their old order. ids: the engine's material of each part.
+std::vector<std::vector<int>> sameMaterial(const std::vector<void *> &ids, const std::vector<uint8_t> &taken) {
+    std::vector<std::vector<int>> groups;
+    std::vector<uint8_t> done(taken);
+    for (size_t i = 0; i < ids.size(); i++) {
+        if (done[i] || !ids[i]) continue;
+        std::vector<int> group;
+        for (size_t k = i; k < ids.size(); k++) if (!done[k] && ids[k] == ids[i]) { group.push_back((int) k); done[k] = 1; }
+        if (group.size() > 1) groups.push_back(group);
+    }
+    return groups;
+}
 void dropPage(Page *p) {
     if (!p || --p->users > 0) return;
     for (auto it = gPages.begin(); it != gPages.end(); ++it) if (it->second == p) { gPages.erase(it); break; }
@@ -201,7 +219,7 @@ Page *pageOf(const std::vector<const Look *> &cells) {
     return p;
 }
 
-struct Joined { std::vector<Page *> pages; std::vector<void *> materials; std::vector<int> packed; };  // materials: one for each part that is drawn
+struct Joined { std::vector<Page *> pages; std::vector<void *> materials; std::vector<int> packed, direct; };  // materials: one for each part that is drawn; direct: parts that share their own
 // mesh: the merged one, a part for each piece. In steps: every look, every page and the new triangles are one each.
 struct JoinJob {
     enum Result { kMore, kJoined, kLeft };  // left: the mesh is as it was
@@ -227,22 +245,25 @@ struct JoinJob {
         return kLeft;
     }
     bool begin(void *itsMesh, const std::vector<void *> &itsMaterials, const std::vector<std::pair<int, int>> &itsCorners, int all) {
-        if (!pagesWanted()) return false;
-        if (!gPg.asked) {
+        if (pagesWanted() && !gPg.asked) {
             gPg.asked = true;
             void *b = invoke(gPg.support, nullptr);
-            if (!b || !(at<int32_t>(b, kObjFirst) & 1)) { gPg.ok = false; return false; }
+            if (!b || !(at<int32_t>(b, kObjFirst) & 1)) gPg.ok = false;
         }
+        const bool pages = pagesWanted();
+        if (!pages && !directWanted()) return false;
         mesh = itsMesh;
         materials = itsMaterials;  // held by the caller, as the mesh
         corners = itsCorners;
         n = (int) materials.size();
-        uv = invoke(gPg.uv, mesh);
-        if (!uv || at<int32_t>(uv, kArrLength) != all) return false;
+        if (pages) {
+            uv = invoke(gPg.uv, mesh);
+            if (!uv || at<int32_t>(uv, kArrLength) != all) return false;
+        } else looked = n;
         textures = gE.arrayNew(gMg.kObject, n * 3 + 1);
         handle = textures ? gA.gchandle_new(textures, false) : nullptr;
         if (!handle) return false;
-        setRef(textures, kArrData + n * 3 * sizeof(void *), uv);
+        if (uv) setRef(textures, kArrData + n * 3 * sizeof(void *), uv);
         looks.resize((size_t) n);
         crcs.assign((size_t) n, 0);
         taken.assign((size_t) n, 0);
@@ -291,7 +312,17 @@ struct JoinJob {
         out.materials.push_back(p ? p->material : materials[parts[0]]);
         return kMore;
     }
+    void together() {
+        std::vector<void *> ids;
+        for (void *m : materials) ids.push_back(living(m) ? at<void *>(m, gE.cached) : nullptr);
+        for (const std::vector<int> &parts : sameMaterial(ids, taken)) {
+            for (int i : parts) { taken[i] = 1; out.direct.push_back(i); }
+            draws.push_back(parts);
+            out.materials.push_back(materials[parts[0]]);
+        }
+    }
     int triangles() {
+        if (directWanted()) together();
         if (draws.empty()) return leave();
         for (int i = 0; i < n; i++) if (!taken[i]) { draws.push_back({i}); out.materials.push_back(materials[i]); }
         // the triangles: read them all before the first change
@@ -329,7 +360,7 @@ struct JoinJob {
             }
             joined.push_back(a);
         }
-        V2 *place = &at<V2>(uv, kArrData);
+        V2 *place = uv ? &at<V2>(uv, kArrData) : nullptr;
         for (const Move &m : moves) for (int v = corners[m.part].first; v < corners[m.part].first + corners[m.part].second; v++)
             place[v] = {place[v].x * m.ax + m.bx, place[v].y * m.ay + m.by};
         if (!moves.empty()) setOn(gPg.setUv, mesh, uv);
@@ -352,9 +383,13 @@ void hookPages() {
     const char *core = "UnityEngine.CoreModule.dll", *ns = "UnityEngine";
     void *material = gE.kMaterial, *shader = findClassIn(core, ns, "Shader"), *texture = findClassIn(core, ns, "Texture"), *graphics = findClassIn(core, ns, "Graphics");
     void *system = findClassIn(core, ns, "SystemInfo");
-    gPg.k2D = findClassIn(core, ns, "Texture2D");
     gPg.kInt = findClassIn("mscorlib.dll", "System", "Int32");
-    bool ok = material && shader && texture && graphics && system && gPg.k2D && gPg.kInt && gMaterialCrc && gCopyMaterial;
+    gPg.indices = methodTaking(gMg.kMesh, "GetIndices", {"System.Int32", "System.Boolean"});
+    gPg.setIndices = methodTaking(gMg.kMesh, "SetIndices", {"System.Int32[]", "UnityEngine.MeshTopology", "System.Int32", "System.Boolean"});
+    gPg.setSubs = findMethod(gMg.kMesh, "set_subMeshCount", 1);
+    gPg.direct = gPg.kInt && gPg.indices && gPg.setIndices && gPg.setSubs;
+    gPg.k2D = findClassIn(core, ns, "Texture2D");
+    bool ok = gPg.direct && material && shader && texture && graphics && system && gPg.k2D && gMaterialCrc && gCopyMaterial;
     auto need = [&](const void *&m, const void *found, const char *name) {
         m = found;
         if (ok && !m) { ok = false; }
@@ -364,13 +399,11 @@ void hookPages() {
     plain(gPg.number, shader, "PropertyToID", 1); plain(gPg.wide, texture, "get_width", 0); plain(gPg.high, texture, "get_height", 0); plain(gPg.levels, texture, "get_mipmapCount", 0);
     plain(gPg.format, gPg.k2D, "get_format", 0); plain(gPg.wrap, texture, "get_wrapMode", 0); plain(gPg.filter, texture, "get_filterMode", 0);
     plain(gPg.aniso, texture, "get_anisoLevel", 0); plain(gPg.setAniso, texture, "set_anisoLevel", 1); plain(gPg.support, system, "get_copyTextureSupport", 0);
-    plain(gPg.uv, gMg.kMesh, "get_uv", 0); plain(gPg.setUv, gMg.kMesh, "set_uv", 1); plain(gPg.setSubs, gMg.kMesh, "set_subMeshCount", 1);
+    plain(gPg.uv, gMg.kMesh, "get_uv", 0); plain(gPg.setUv, gMg.kMesh, "set_uv", 1);
     plain(gPg.apply, gPg.k2D, "Apply", 2);
     const char *i = "System.Int32", *b = "System.Boolean";
     need(gPg.make, ok ? methodTaking(gPg.k2D, ".ctor", {i, i, "UnityEngine.TextureFormat", b}) : nullptr, "Texture2D");
     need(gPg.copy, ok ? methodTaking(graphics, "CopyTexture", {"UnityEngine.Texture", i, i, i, i, i, i, "UnityEngine.Texture", i, i, i, i}) : nullptr, "CopyTexture");
-    need(gPg.indices, ok ? methodTaking(gMg.kMesh, "GetIndices", {i, b}) : nullptr, "GetIndices");
-    need(gPg.setIndices, ok ? methodTaking(gMg.kMesh, "SetIndices", {"System.Int32[]", "UnityEngine.MeshTopology", i, b}) : nullptr, "SetIndices");
     void *(*text)(const char *) = nullptr;
     if (void *h = xdl_open("libil2cpp.so", XDL_DEFAULT)) load(h, "il2cpp_string_new", text);
     ok = ok && text;

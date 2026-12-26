@@ -1,5 +1,12 @@
 // Fallback for Unity's linked GLES programs, independent of shader source and caches.
 // Included in RenderHooks.cpp inside its anonymous namespace.
+// The effect's own program is the same for every game shader with its inputs in the same places: made once for each layout.
+struct ParticlePass {
+    GLint pos, color, uv;
+    GLuint pass;  // 0: it did not build
+    GLint modelOut, vpOut, stOut, tintOut, texOut, fxOut, fogOut, lookOut, rampOut;
+};
+thread_local std::vector<ParticlePass> tParticlePasses;
 struct LinkedParticle {
     GLuint program=0, pass=0;
     GLint pos=-1, color=-1, uv=-1, tex=-1, transform=-1, tint=-1;
@@ -130,7 +137,14 @@ struct LinkedParticle {
         skip=0;
         ++config().linkedParticles;
     }
+    bool take(const ParticlePass &o) {
+        pass=o.pass; failed=!o.pass;
+        modelOut=o.modelOut; vpOut=o.vpOut; stOut=o.stOut; tintOut=o.tintOut; texOut=o.texOut;
+        fxOut=o.fxOut; fogOut=o.fogOut; lookOut=o.lookOut; rampOut=o.rampOut;
+        return pass!=0;
+    }
     bool build() {
+        for(const ParticlePass &o : tParticlePasses) if(o.pos==pos && o.color==color && o.uv==uv) return take(o);
         static const char *vertex=R"GL(#version 300 es
 in vec4 vertex;
 in vec4 pigment;
@@ -191,13 +205,16 @@ void main() {
         glLinkProgram(pass);glDeleteShader(v);glDeleteShader(f);
         GLint ok=0;glGetProgramiv(pass,GL_LINK_STATUS,&ok);
         if(!ok) {
-            glDeleteProgram(pass);pass=0;failed=true;++config().particleRejects;return false;
+            glDeleteProgram(pass);pass=0;failed=true;++config().particleRejects;
+            tParticlePasses.push_back({pos,color,uv,0,-1,-1,-1,-1,-1,-1,-1,-1,-1});
+            return false;
         }
         modelOut=glGetUniformLocation(pass,"model");vpOut=glGetUniformLocation(pass,"vp");
         stOut=glGetUniformLocation(pass,"st");tintOut=glGetUniformLocation(pass,"tint");
         texOut=glGetUniformLocation(pass,"sprite");fxOut=glGetUniformLocation(pass,"settings");
         fogOut=glGetUniformLocation(pass,"fog");
         lookOut=glGetUniformLocation(pass,"look");rampOut=glGetUniformLocation(pass,"ramp");
+        tParticlePasses.push_back({pos,color,uv,pass,modelOut,vpOut,stOut,tintOut,texOut,fxOut,fogOut,lookOut,rampOut});
         return true;
     }
 };

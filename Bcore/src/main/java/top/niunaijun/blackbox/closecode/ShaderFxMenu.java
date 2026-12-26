@@ -380,6 +380,13 @@ final class ShaderFxMenu {
             ShaderFxNative.previewParticles();
             dialog.dismiss();
         });
+        LinearLayout show = card(root, "Show particles");
+        String[][] whose = {{"Your player", "you"}, {"Other players", "others"}, {"Your spells", "spells"},
+                {"Other players' spells", "other_spells"}, {"Mob spells", "mob_spells"}, {"Mounts and pets", "mounts"}, {"Scenery", "scenery"}};
+        for (String[] w : whose) {
+            String key = "show_particles_" + w[1];
+            toggle(show, w[0], null, !"0".equals(cfg.get(key)), on -> setLive(key, on));
+        }
         updateFpsLabel();
     }
 

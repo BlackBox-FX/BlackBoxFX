@@ -106,7 +106,7 @@ bool particleNow() {
     if (!gFollowState.load(std::memory_order_relaxed) || !linkedCurrent || !tFogPrograms || linkedCurrent >= tFogPrograms->size()) return false;
     const LinkedParticle &p = (*tFogPrograms)[linkedCurrent].particle;
     if (!p.program || p.failed) return false;
-    if (tState.known != DrawState::kAll || tAskDriver) tState.query();
+    if (tState.known != DrawState::kAll || tAskDriver) askState();
     return tState.blend && tState.depth && !tState.writes;
 }
 typedef void (*DrawFrom)(GLenum, GLsizei, GLenum, const void *, GLint);

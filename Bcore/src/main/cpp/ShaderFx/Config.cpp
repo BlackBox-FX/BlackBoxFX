@@ -286,7 +286,7 @@ void loadConfig() {
     std::string text;
     if (!readFile(path("config.txt"), text)) return;
     Config &c = config();
-    if (text.find("rewrites_off") == std::string::npos) { c.rewritesOff = 0; c.pagesOff = false; c.jobsOff = false; c.parallelOff = false; }  // the line is gone: all parts on again
+    if (text.find("rewrites_off") == std::string::npos) { c.rewritesOff = 0; c.pagesOff = false; c.batchOff = false; c.directOff = false; c.jobsOff = false; c.particlesOff = false; c.parallelOff = false; }  // the line is gone: all parts on again
     bool master = true, plates = true, party = false;
     size_t pos = 0;
     while (pos < text.size()) {
@@ -320,7 +320,10 @@ void loadConfig() {
         else if (key == "spread_threads") c.spreadThreads = parseBool(v);
         else if (key == "gpu_skinning") c.gpuSkinning = parseBool(v);
         else if (key == "rewrites_off") { c.rewritesOff = rewriteBits(v); c.pagesOff = v.find("pages") != std::string::npos || v.find("all") != std::string::npos;
+                                           c.directOff = v.find("direct") != std::string::npos || v.find("all") != std::string::npos;
+                                           c.batchOff = v.find("batch") != std::string::npos || v.find("all") != std::string::npos;
                                            c.jobsOff = v.find("jobs") != std::string::npos || v.find("all") != std::string::npos;
+                                           c.particlesOff = v.find("particles") != std::string::npos || v.find("all") != std::string::npos;
                                            c.parallelOff = v.find("parallel") != std::string::npos || v.find("all") != std::string::npos; }
         else if (key == "shader_text_limit") c.shaderTextLimit = parseBool(v);
         else if (key == "hook_draws") c.hookDraws = parseBool(v);
@@ -331,6 +334,13 @@ void loadConfig() {
         else if (key == "lut_strength") c.lutStrength = f;
         else if (key == "hud_exclude") c.hudExclude = parseBool(v);
         else if (key == "particle_fx") c.particles = parseBool(v);
+        else if (key == "show_particles_you") c.showParticles[kParticlesYou] = parseBool(v);
+        else if (key == "show_particles_others") c.showParticles[kParticlesOthers] = parseBool(v);
+        else if (key == "show_particles_spells") c.showParticles[kParticlesSpells] = parseBool(v);
+        else if (key == "show_particles_other_spells") c.showParticles[kParticlesOtherSpells] = parseBool(v);
+        else if (key == "show_particles_mob_spells") c.showParticles[kParticlesMobSpells] = parseBool(v);
+        else if (key == "show_particles_mounts") c.showParticles[kParticlesMounts] = parseBool(v);
+        else if (key == "show_particles_scenery") c.showParticles[kParticlesScenery] = parseBool(v);
         else if (key == "particle_flow") c.particleFlow = parseBool(v);
         else if (key == "particle_strength") c.particleStrength = std::isfinite(f) ? fminf(100.f,fmaxf(0.f,f))*0.01f : 0.8f;
         else if (key == "zone_fog_fix") c.zoneFogFix = parseBool(v);

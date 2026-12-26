@@ -3,6 +3,7 @@
 // are the same. The engine then moves the bones, works out the bounds and bends the corners once per character.
 // The game's own pieces stay as they are, only switched off. The moment one of them changes (new gear, hidden, fading)
 // they are switched on again and the merged one goes; when it is quiet again a new one is made.
+// Weapons, shields and pieces that never bend come along when that saves a draw; hiding one only shortens the draw it is in.
 // Left out: see-through pieces (their drawing order matters), mounts, pets, and characters shown in menus.
 // Included by WorldFx.cpp after RigidFx.h; "merge" in rewrites_off (config.txt) turns it off.
 #if defined(__arm__) || defined(__aarch64__)
@@ -16,24 +17,32 @@ struct {
     const void *has = nullptr, *colours = nullptr, *id = nullptr, *enable = nullptr, *materials = nullptr, *offscreen = nullptr, *setOffscreen = nullptr;
     const void *objectCtor = nullptr, *setLayer = nullptr, *culling = nullptr, *setCulling = nullptr, *upload = nullptr;
     bool (*isVisible)(void *, const void *) = nullptr;
-    bool ok = false;
+    const void *filterMesh = nullptr, *getSub = nullptr, *setSub = nullptr, *box = nullptr, *setBox = nullptr, *toLocal = nullptr;
+    size_t atCount = 0;       // SubMeshDescriptor.indexCount
+    bool ok = false, weapons = false;
 } gMg;
 #include "PageFx.h"
 struct MergedPart { void *piece, *renderer, *material; };
+struct Range { alignas(8) uint8_t v[48]; };  // UnityEngine.Rendering.SubMeshDescriptor
+// A weapon or another piece the game hides now and then. It is the last one of the draw it shares: hidden, that draw is shorter.
+struct Weapon { size_t part; int32_t draw, count; Range whole; bool off; };
 struct Merged {
     void *keep = nullptr;  // handle of an array that holds on to everything below
     void *model = nullptr, *skeleton = nullptr, *object = nullptr, *renderer = nullptr, *mesh = nullptr;
     std::vector<MergedPart> parts;
     Joined joined;                 // parts drawn together (PageFx.h)
-    std::vector<uint32_t> looks;   // check sums of their materials
-    bool stale = false, old = false;  // old: made before the pages were turned on or off
+    std::vector<uint32_t> looks;   // check sums of the materials of those with a page
+    std::vector<void *> directMaterials;  // the engine's material of each of joined.direct
+    std::vector<Weapon> weapons;
+    bool stale = false, old = false;  // old: made before the pages or the direct groups were turned on or off
+    bool grouped() const { return !joined.packed.empty() || !joined.direct.empty(); }
     size_t next = 0;
 };
 struct WaitingModel { void *handle; double when; int tries; };
 std::unordered_map<void *, WaitingModel> gMergeWaiting;   // by model
 std::unordered_map<void *, Merged *> gMergedPieces;       // by piece
 std::vector<Merged *> gMerged;
-std::unordered_set<void *> gOnAndOff;  // pieces the game hides now and then (weapons, off-hand): left out, or the whole character comes apart each time
+std::unordered_set<void *> gOnAndOff;  // pieces the game hides now and then (weapons, off-hand)
 
 void mergedLookChanged(void *piece) {  // its material was changed in place: a page has a copy of it
     auto it = gMergedPieces.find(piece);
@@ -103,10 +112,23 @@ bool setMaterials(const std::vector<MergedPart> &parts, void *renderer) {
     return true;
 }
 
+void showWeapon(Merged *m, Weapon &w, bool on) {
+    Range r = w.whole;
+    if (!on) at<int32_t>(r.v, gMg.atCount) -= w.count;
+    int32_t flags = 1 | 2 | 8;  // nothing to check, and the bounds stay
+    void *args[] = {&w.draw, &r, &flags};
+    invoke(gMg.setSub, m->mesh, args);
+    w.off = !on;
+}
+
 struct Candidate {
     void *piece, *renderer, *mesh, *bones, *poses, *material;
     int corners, slots, first, firstSlot;
     bool coloured;
+    void *filter;    // of a piece that never bends (RigidFx.h), and the only bone it hangs on
+    int only;
+    bool weapon;
+    void *itsMesh() const { return filter ? invoke(gMg.filterMesh, filter) : invoke(gRg.mesh, renderer); }
 };
 template<typename T>
 bool near(const T &a, const T &b, float by) {
@@ -117,8 +139,8 @@ bool near(const T &a, const T &b, float by) {
 
 // Putting one character together takes up to 45 ms, so it is done in steps, a few milliseconds of them a frame. Until the
 // last step the game's own pieces are drawn; if one of them changes in between, the work is thrown away and starts again later.
-enum MergeStep { kDoCollect, kDoCombine, kDoColours, kDoWeights, kDoBones, kDoSetBones, kDoJoin, kDoUpload, kDoObject, kDoShow, kMergeSteps };
-constexpr const char *kStepNames[] = {"collecting", "combining", "colours", "weights", "bones", "setting bones", "textures", "upload", "new object", "showing"};
+enum MergeStep { kDoCollect, kDoMatch, kDoCombine, kDoColours, kDoWeights, kDoBones, kDoSetBones, kDoJoin, kDoUpload, kDoObject, kDoShow, kMergeSteps };
+constexpr const char *kStepNames[] = {"collecting", "matching", "combining", "colours", "weights", "bones", "setting bones", "textures", "upload", "new object", "showing"};
 constexpr double kMergeBudget = 0.0025;  // seconds a frame; a step that takes longer is the only one of its frame
 double gStepWorst[kMergeSteps] = {};
 struct MergeJob {
@@ -135,12 +157,16 @@ struct MergeJob {
     int32_t layer = -1, shadows = -1;
     int corners = 0, slots = 0;
     size_t n = 0;
-    bool counted = true, pages = false;
+    bool counted = true;
+    int mode = 0;
     std::vector<Slot> kept;
     std::vector<int> to;
     std::vector<void *> looks;
     JoinJob join;
     bool joined = false;
+    std::vector<Look> seen;  // for the weapons
+    void *textures = nullptr;
+    size_t matched = 0;
 
     void *keep(void *o) {
         if (held < room) setRef(hold, kArrData + held++ * sizeof(void *), o);
@@ -170,6 +196,7 @@ struct MergeJob {
         if (step > kDoCombine && !living(mesh)) return kAgain;  // nothing shows it yet: the game's cleanup of unused assets may take it
         switch (step) {
             case kDoCollect: return collect();
+            case kDoMatch: return match();
             case kDoCombine: return combine();
             case kDoColours: return colours();
             case kDoWeights: return readWeights();
@@ -188,7 +215,7 @@ struct MergeJob {
         List all(at<void *>(model, oP.components));
         if (!living(skeleton) || all.size < 2 || all.size > 64) return kDone;
         listed = all.size;
-        room = 12 + (size_t) all.size * 6;
+        room = 14 + (size_t) all.size * 8;
         hold = gE.arrayNew(gMg.kObject, room);
         handle = hold ? gA.gchandle_new(hold, false) : nullptr;
         if (!handle) return kDone;
@@ -198,35 +225,93 @@ struct MergeJob {
             if (!p || at<uint8_t>(p, oP.noLonger)) continue;
             if (gMergedPieces.count(p)) return kDone;
             if (!at<uint8_t>(p, oP.finished)) return kAgain;
-            void *thing = at<void *>(p, oP.object), *r = at<void *>(p, oP.renderer), *material = at<void *>(p, oP.material);
-            if (gOnAndOff.count(p) || at<uint8_t>(p, oP.hidden) || at<uint8_t>(p, oP.alwaysHidden) || at<uint8_t>(p, oP.transparent) || !living(thing) || !living(r) ||
-                !living(material) || gA.object_get_class(r) != gRg.skinned) continue;
-            void *used = invoke(gRg.material, r), *shader = living(used) ? invoke(gRg.shader, used) : nullptr;
-            if (!living(shader)) continue;
-            if (valueOf<int32_t>(gRg.queue, used, 9999) > 2500) continue;
-            if (!rigidShader(monoString(invoke(gRg.name, shader)))) continue;
-            void *itsMesh = invoke(gRg.mesh, r);
-            if (!living(itsMesh) || !valueOf<uint8_t>(gMg.readable, itsMesh, 0) || valueOf<int32_t>(gMg.subs, itsMesh, 0) != 1) continue;
-            void *modifier[] = {gRg.modifierType};
-            const int32_t itsLayer = valueOf<int32_t>(gRg.layer, thing, gRg.inspection), itsShadows = at<uint8_t>(p, oP.shadows) ? 1 : 0;
-            if (itsLayer == gRg.inspection) return kDone;
-            if (living(invoke(gRg.component, thing, modifier))) continue;
-            void *t = gE.transformOf(thing, nullptr), *parent = gE.parentOf(t, nullptr);
-            if (!living(parent) || at<void *>(parent, gE.cached) != at<void *>(skeleton, gE.cached)) continue;
+            void *thing = at<void *>(p, oP.object);
+            if (living(thing) && living(at<void *>(p, oP.renderer)) && !at<uint8_t>(p, oP.hidden) && !at<uint8_t>(p, oP.alwaysHidden) &&
+                valueOf<int32_t>(gRg.layer, thing, gRg.inspection) == gRg.inspection) return kDone;
+        }
+        for (int i = 0; i < all.size; i++) if (all[i] && !gOnAndOff.count(all[i]) && !isRigid(all[i])) take(all[i], false);
+        const size_t bent = c.size();
+        if (bent && gMg.weapons && pagesWanted()) for (int i = 0; i < all.size; i++) if (all[i] && (gOnAndOff.count(all[i]) || isRigid(all[i]))) take(all[i], true);
+        if (bent == 0 || c.size() < 2) return kDone;
+        if (c.size() > bent) {
+            textures = keep(gE.arrayNew(gMg.kObject, c.size() * 3));
+            if (!textures) return kDone;
+        }
+        return next();
+    }
+    void take(void *p, bool weapon) {
+        if (at<uint8_t>(p, oP.noLonger)) return;
+        void *thing = at<void *>(p, oP.object), *r = at<void *>(p, oP.renderer), *material = at<void *>(p, oP.material);
+        if (at<uint8_t>(p, oP.hidden) || at<uint8_t>(p, oP.alwaysHidden) || at<uint8_t>(p, oP.transparent) || !living(thing) || !living(r) || !living(material)) return;
+        const bool stiff = weapon && isRigid(p);
+        if (!stiff && gA.object_get_class(r) != gRg.skinned) return;
+        void *used = invoke(gRg.material, r), *shader = living(used) ? invoke(gRg.shader, used) : nullptr;
+        if (!living(shader)) return;
+        if (valueOf<int32_t>(gRg.queue, used, 9999) > 2500) return;
+        if (!rigidShader(monoString(invoke(gRg.name, shader)))) return;
+        void *filter = nullptr;
+        if (stiff) {
+            void *type[] = {gRg.filterType};
+            filter = invoke(gRg.component, thing, type);
+            if (!living(filter)) return;
+        }
+        void *itsMesh = filter ? invoke(gMg.filterMesh, filter) : invoke(gRg.mesh, r);
+        if (!living(itsMesh) || !valueOf<uint8_t>(gMg.readable, itsMesh, 0) || valueOf<int32_t>(gMg.subs, itsMesh, 0) != 1) return;
+        void *modifier[] = {gRg.modifierType};
+        const int32_t itsLayer = valueOf<int32_t>(gRg.layer, thing, gRg.inspection), itsShadows = at<uint8_t>(p, oP.shadows) ? 1 : 0;
+        if (living(invoke(gRg.component, thing, modifier))) return;
+        void *t = gE.transformOf(thing, nullptr), *parent = gE.parentOf(t, nullptr);
+        if (!living(parent)) return;
+        void *itsBones = nullptr, *itsPoses = invoke(gRg.poses, itsMesh);
+        int only = -1, some = 0;
+        if (stiff) {  // it hangs on its bone; all the others of its mesh move nothing
+            const RigidMesh *m = rigidMesh(itsMesh);
+            some = itsPoses ? at<int32_t>(itsPoses, kArrLength) : 0;
+            if (!m || some != m->poses || itsLayer != layer || itsShadows != shadows || !hangsUnder(parent, skeleton)) return;
+            itsBones = gE.arrayNew(gMg.kBone, some);
+            if (!itsBones) return;
+            for (int b = 0; b < some; b++) setRef(itsBones, kArrData + b * sizeof(void *), parent);
+            only = m->bone;
+        } else {
+            if (at<void *>(parent, gE.cached) != at<void *>(skeleton, gE.cached)) return;
             const V3 itsPlace = gE.localPosition(t, nullptr), itsSize = gE.localScale(t, nullptr);
             const V4 itsTurn = gE.localRotation(t, nullptr);
             if (layer < 0) { layer = itsLayer; shadows = itsShadows; place = itsPlace; size = itsSize; turn = itsTurn; }
-            if (itsLayer != layer || itsShadows != shadows || !near(itsPlace, place, 1e-4f) || !near(itsSize, size, 1e-4f) || !near(itsTurn, turn, 1e-4f)) continue;
-            void *itsBones = invoke(gRg.bones, r), *itsPoses = invoke(gRg.poses, itsMesh);
-            const int some = itsBones ? at<int32_t>(itsBones, kArrLength) : 0;
-            if (!itsPoses || some < 1 || at<int32_t>(itsPoses, kArrLength) != some) continue;
-            bool whole = true;
-            for (int b = 0; b < some && whole; b++) whole = living(at<void *>(itsBones, kArrData + b * sizeof(void *)));
-            if (!whole) continue;
-            int32_t colour = 3;  // VertexAttribute.Color
-            void *asked[] = {&colour}, *has = invoke(gMg.has, itsMesh, asked);
-            c.push_back({p, r, itsMesh, itsBones, itsPoses, material, valueOf<int32_t>(gRg.corners, itsMesh, 0), some, 0, 0, has && at<uint8_t>(has, kObjFirst)});
-            keep(p); keep(r); keep(itsMesh); keep(itsBones); keep(itsPoses);
+            if (itsLayer != layer || itsShadows != shadows || !near(itsPlace, place, 1e-4f) || !near(itsSize, size, 1e-4f) || !near(itsTurn, turn, 1e-4f)) return;
+            itsBones = invoke(gRg.bones, r);
+            some = itsBones ? at<int32_t>(itsBones, kArrLength) : 0;
+        }
+        if (!itsPoses || some < 1 || at<int32_t>(itsPoses, kArrLength) != some) return;
+        for (int b = 0; b < some; b++) if (!living(at<void *>(itsBones, kArrData + b * sizeof(void *)))) return;
+        int32_t colour = 3;  // VertexAttribute.Color
+        void *asked[] = {&colour}, *has = invoke(gMg.has, itsMesh, asked);
+        c.push_back({p, r, itsMesh, itsBones, itsPoses, material, valueOf<int32_t>(gRg.corners, itsMesh, 0), some, 0, 0, has && at<uint8_t>(has, kObjFirst), filter, only, weapon});
+        keep(p); keep(r); keep(itsMesh); keep(itsBones); keep(itsPoses); keep(filter);
+    }
+    // A weapon comes along only if it can be drawn together with another piece, one for each such draw.
+    Result match() {
+        if (textures) {
+            if (matched < c.size()) {
+                seen.emplace_back();
+                void *used = invoke(gRg.material, c[matched].renderer);
+                if (!living(used) || !lookOf(used, seen.back(), textures, (int) matched * 3)) seen.back().same.clear();
+                matched++;
+                return kMore;
+            }
+            std::vector<Candidate> with;
+            std::vector<std::string> looksTaken;
+            for (size_t i = 0; i < c.size(); i++) {
+                const std::string &same = seen[i].same;
+                if (c[i].weapon) {
+                    bool another = false;
+                    for (size_t k = 0; k < c.size() && !same.empty(); k++) another = another || (!c[k].weapon && seen[k].same == same);
+                    if (!another || std::find(looksTaken.begin(), looksTaken.end(), same) != looksTaken.end()) continue;
+                    looksTaken.push_back(same);
+                }
+                with.push_back(c[i]);
+            }
+            c.swap(with);
+            seen.clear();
         }
         for (; n < c.size() && corners + c[n].corners < 65000; n++) {
             c[n].first = corners;
@@ -288,6 +373,7 @@ struct MergeJob {
         if (!full || (!counted && !plain)) return fail("bone weights not understood");
         to.resize((size_t) slots);
         for (const Candidate &x : c) for (int b = 0; b < x.slots; b++) {
+            if (x.only >= 0 && b != x.only) continue;  // filled in below
             void *bone = at<void *>(x.bones, kArrData + b * sizeof(void *));
             const M4 *pose = &at<M4>(x.poses, kArrData + b * sizeof(M4));
             float scale = 0;
@@ -297,6 +383,7 @@ struct MergeJob {
             if (s == kept.size()) kept.push_back({bone, pose});
             to[(size_t) (x.firstSlot + b)] = (int) s;
         }
+        for (const Candidate &x : c) if (x.only >= 0) for (int b = 0; b < x.slots; b++) to[(size_t) (x.firstSlot + b)] = to[(size_t) (x.firstSlot + x.only)];
         for (const Candidate &x : c) for (int v = x.first; v < x.first + x.corners; v++) for (int k = 0; k < 4; k++)
             w[v].b[k] = w[v].w[k] > 0 ? to[(size_t) (counted ? w[v].b[k] : w[v].b[k] + x.firstSlot)] : 0;
         bones = keep(gE.arrayNew(gMg.kBone, kept.size()));
@@ -324,7 +411,7 @@ struct MergeJob {
                 if (!living(looks.back())) return kAgain;
                 ranges.push_back({x.first, x.corners});
             }
-            pages = pagesWanted();
+            mode = joinMode();
             if (!join.begin(mesh, looks, ranges, corners)) return next();
             return kMore;
         }
@@ -332,6 +419,42 @@ struct MergeJob {
         if (r == JoinJob::kMore) return kMore;
         joined = r == JoinJob::kJoined;
         return next();
+    }
+    // Many stiff pieces are stored a hundred times too big and made small by their bone: the character's box has to have them
+    // where and as big as they are drawn, or it is never out of view.
+    bool fitBox(void *t) {
+        bool stiff = false;
+        for (const Candidate &x : c) stiff = stiff || x.only >= 0;
+        if (!stiff) return true;
+        void *box = invoke(gMg.toLocal, t);
+        if (!box) return false;
+        const M4 local = at<M4>(box, kObjFirst);
+        struct Box { float centre[3], half[3]; } all = {};
+        float lo[3] = {INFINITY, INFINITY, INFINITY}, hi[3] = {-INFINITY, -INFINITY, -INFINITY};
+        for (const Candidate &x : c) {
+            void *its = living(x.mesh) ? invoke(gMg.box, x.mesh) : nullptr;
+            if (!its) return false;
+            Box b = at<Box>(its, kObjFirst);
+            if (x.only >= 0) {
+                void *bone = invoke(gRg.world, at<void *>(x.bones, kArrData + x.only * sizeof(void *)));
+                if (!bone) return false;
+                const M4 m = local * at<M4>(bone, kObjFirst) * at<M4>(x.poses, kArrData + x.only * sizeof(M4));
+                const Box was = b;
+                for (int i = 0; i < 3; i++) {
+                    b.centre[i] = m.v[12 + i];
+                    b.half[i] = 0;
+                    for (int k = 0; k < 3; k++) { b.centre[i] += m.v[k * 4 + i] * was.centre[k]; b.half[i] += std::fabs(m.v[k * 4 + i]) * was.half[k]; }
+                }
+            }
+            for (int i = 0; i < 3; i++) { lo[i] = std::min(lo[i], b.centre[i] - b.half[i]); hi[i] = std::max(hi[i], b.centre[i] + b.half[i]); }
+        }
+        for (int i = 0; i < 3; i++) {
+            if (!(hi[i] >= lo[i] && hi[i] - lo[i] < 1e6f)) return false;
+            all.centre[i] = (lo[i] + hi[i]) / 2;
+            all.half[i] = (hi[i] - lo[i]) / 2;
+        }
+        setOn(gMg.setBox, mesh, &all);
+        return true;
     }
     Result makeObject() {
         object = keep(gA.object_new(gE.kGameObject));
@@ -342,6 +465,7 @@ struct MergeJob {
         gE.setLocalPosition(t, place, nullptr);
         gE.setLocalRotation(t, turn, nullptr);
         gE.setLocalScale(t, size, nullptr);
+        if (!fitBox(t)) return kAgain;
         setOn(gMg.setLayer, object, &layer);
         renderer = keep(addTo(object, gRg.skinnedType));
         if (!living(renderer)) return fail("no new renderer");
@@ -357,7 +481,7 @@ struct MergeJob {
     Result show() {  // all at once: the new one on, the game's own off
         if (!living(object) || !living(renderer) || !living(mesh)) return kAgain;
         for (size_t i = 0; i < n; i++) {
-            void *used = invoke(gRg.material, c[i].renderer), *its = invoke(gRg.mesh, c[i].renderer);
+            void *used = invoke(gRg.material, c[i].renderer), *its = c[i].itsMesh();
             if (!living(used) || !living(its) || !living(looks[i]) || at<void *>(used, gE.cached) != at<void *>(looks[i], gE.cached) || at<void *>(its, gE.cached) != at<void *>(c[i].mesh, gE.cached) ||
                 valueOf<int32_t>(gRg.layer, at<void *>(c[i].piece, oP.object), -1) != layer) return kAgain;
         }
@@ -371,10 +495,21 @@ struct MergeJob {
             for (size_t i = 0; good && i < join.out.materials.size(); i++) setRef(array, kArrData + i * sizeof(void *), join.out.materials[i]);
             if (good) setOn(gMg.materials, renderer, array);
             for (int i : join.out.packed) m->looks.push_back(join.crcs[i]);
+            for (int i : join.out.direct) m->directMaterials.push_back(at<void *>(looks[i], gE.cached));
         } else good = setMaterials(m->parts, renderer);
         if (!good) { delete m; return kAgain; }
         if (joined) { m->joined = join.out; join.out = {}; }
-        m->old = pages != pagesWanted();
+        m->old = mode != joinMode();
+        for (size_t i = 0; i < n; i++) if (c[i].weapon) {
+            Weapon w = {i, (int32_t) i, 0, {}, false};
+            if (joined) for (size_t d = 0; d < join.draws.size(); d++) if (join.draws[d].back() == (int) i) w.draw = (int32_t) d;
+            int32_t none = 0;
+            void *own[] = {&none}, *shared[] = {&w.draw}, *a = invoke(gMg.getSub, c[i].mesh, own), *b = invoke(gMg.getSub, mesh, shared);
+            if (!a || !b) { gMg.weapons = false; break; }  // then it is like any other piece, and left out from now on
+            memcpy(&w.whole, &at<uint8_t>(b, kObjFirst), sizeof w.whole);
+            w.count = at<int32_t>(a, kObjFirst + gMg.atCount);
+            if (w.count > 0 && w.count <= at<int32_t>(w.whole.v, gMg.atCount)) m->weapons.push_back(w);
+        }
         setEnabled(renderer, true);
         for (const MergedPart &p : m->parts) {
             setEnabled(p.renderer, false);
@@ -467,11 +602,15 @@ void my_ModelVisible(void *self, const void *method) {
     at<uint8_t>(self, oModelVisible) = visible;
 }
 
+Weapon *weaponOf(Merged *m, size_t part) {
+    for (Weapon &w : m->weapons) if (w.part == part) return &w;
+    return nullptr;
+}
 void tickMerge() {
     if (orig_PieceVisible == nullptr) return;
     // turned on or off while playing: they are all made anew, one a frame
-    static bool pages = pagesWanted();
-    if (pages != pagesWanted()) { pages = !pages; for (Merged *m : gMerged) m->old = true; }
+    static int mode = joinMode();
+    if (mode != joinMode()) { mode = joinMode(); for (Merged *m : gMerged) m->old = true; }
     bool redone = false;
     for (size_t i = gMerged.size(); i-- > 0;) {
         Merged *m = gMerged[i];
@@ -479,7 +618,11 @@ void tickMerge() {
         for (size_t k = 0; good && k < m->parts.size(); k++) {
             const MergedPart &p = m->parts[k];
             if (at<void *>(p.piece, oP.renderer) != p.renderer || !living(p.renderer) || at<uint8_t>(p.piece, oP.noLonger)) good = false;
-            else if (at<uint8_t>(p.piece, oP.hidden) || at<uint8_t>(p.piece, oP.alwaysHidden)) {
+            else if (Weapon *w = weaponOf(m, k)) {
+                const bool off = at<uint8_t>(p.piece, oP.hidden) || at<uint8_t>(p.piece, oP.alwaysHidden);
+                if (off != w->off) showWeapon(m, *w, !off);
+                if (at<uint8_t>(p.piece, oP.transparent)) good = false;
+            } else if (at<uint8_t>(p.piece, oP.hidden) || at<uint8_t>(p.piece, oP.alwaysHidden)) {
                 good = false;
                 if (gOnAndOff.size() > 2000) gOnAndOff.clear();
                 gOnAndOff.insert(p.piece);
@@ -487,13 +630,20 @@ void tickMerge() {
             else if (at<uint8_t>(p.piece, oP.transparent)) good = false;
             other = other || at<void *>(p.piece, oP.material) != p.material;
         }
-        if (good && !m->joined.packed.empty()) {
+        if (good && m->grouped()) {
             if (m->old && !redone) { good = false; redone = true; }
             else if (m->stale || other) good = false;
             else if ((gGameFrame + i) % 4 == 0) {  // whatever else may change a material: one part of every character is looked at every fourth frame
-                const size_t k = m->next++ % m->looks.size();
-                void *used = invoke(gRg.material, m->parts[m->joined.packed[k]].renderer);
-                if (!living(used) || (uint32_t) gMaterialCrc(at<void *>(used, gE.cached)) != m->looks[k]) good = false;
+                const size_t k = m->next++ % (m->looks.size() + m->joined.direct.size());
+                if (k < m->looks.size()) {
+                    void *used = invoke(gRg.material, m->parts[m->joined.packed[k]].renderer);
+                    if (!living(used) || (uint32_t) gMaterialCrc(at<void *>(used, gE.cached)) != m->looks[k]) good = false;
+                } else {  // no copy of it anywhere, so it may change, but it has to be the one that is drawn
+                    const std::vector<int> &direct = m->joined.direct;
+                    const size_t d = k - m->looks.size();
+                    void *used = invoke(gRg.material, m->parts[direct[d]].renderer);
+                    if (!living(used) || at<void *>(used, gE.cached) != m->directMaterials[d]) good = false;
+                }
             }
         } else if (good && m->old && !redone) { good = false; redone = true; }
         if (good && other) {
@@ -546,6 +696,19 @@ void hookMerge() {
     if (oModelVisible) hookFunction(codeOf(model, "checkIsVisible", 0), (void *) my_ModelVisible, (void **) &orig_ModelVisible, "CMD5_Model.checkIsVisible");
     gMg.ok = ok;
     if (ok) hookPages();
+    void *range = findClassIn(core, "UnityEngine.Rendering", "SubMeshDescriptor"), *filter = findClassIn(core, ns, "MeshFilter");
+    if (ok && range && filter) {
+        uint32_t align = 0;
+        const size_t count = instOff(range, "<indexCount>k__BackingField");
+        gMg.filterMesh = findMethod(filter, "get_sharedMesh", 0);
+        gMg.getSub = findMethod(gMg.kMesh, "GetSubMesh", 1);
+        gMg.setSub = methodTaking(gMg.kMesh, "SetSubMesh", {"System.Int32", "UnityEngine.Rendering.SubMeshDescriptor", "UnityEngine.Rendering.MeshUpdateFlags"});
+        gMg.box = findMethod(gMg.kMesh, "get_bounds", 0);
+        gMg.setBox = findMethod(gMg.kMesh, "set_bounds", 1);
+        gMg.toLocal = findMethod(gMg.kBone, "get_worldToLocalMatrix", 0);
+        gMg.atCount = count - kObjFirst;
+        gMg.weapons = count > kObjFirst && gMg.atCount + 4 <= sizeof(Range) && gA.class_value_size(range, &align) == (int) sizeof(Range) && gMg.filterMesh && gMg.getSub && gMg.setSub && gMg.box && gMg.setBox && gMg.toLocal;
+    }
 }
 
 #else

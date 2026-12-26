@@ -354,21 +354,31 @@ void my_PieceColour(void *self, const void *method) {
 
 // ---- 2. spell effects: finished ones are put away and used again -------------------------------------------------
 // Only the visible object is kept, and only if it is made of parts known to start over cleanly.
-struct CloneInfo { void *prefab; V4 tint; float scale; bool vfx, reused; };
+struct CloneInfo { void *prefab; V4 tint; float scale; bool vfx, reused; int group; };  // group: whose spell (ParticleGroup)
 struct Idle { void *handle, *native, *prefab; double since; };
-struct Kind { bool ok, vfx; };
+struct Kind { bool ok, vfx, trails; int reused; double last; };  // how often it was used again, and when it was last wanted
 std::unordered_map<void *, CloneInfo> gClones;
 std::unordered_map<void *, Kind> gKinds;
 std::vector<Idle> gIdle;
 void *gSpell = nullptr;  // the spell effect being made or updated
+void *gSpellCaster = nullptr;    // its caster, while it has not noted that itself
+std::vector<void *> gSpellMade;  // the objects it got meanwhile
+void hideSpell(void *spell);  // HideFx.h
+bool gWatchNew = false;         // scenery particles are off: new objects may bring some
+void newObject(void *from, void *made);
 struct { size_t colour, emitter, targetedObject, projectileObject, emitterObject; } oS = {};
 const void *gTrailClear = nullptr;
 constexpr size_t kIdleEach = 4, kIdleAll = 24;
+size_t idleAll() { static const size_t most = lowMemoryDevice() ? kIdleAll : 2 * kIdleAll; return most; }
 
 struct InSpell {
     void *before;
-    explicit InSpell(void *spell) : before(gSpell) { gSpell = spell; }
-    ~InSpell() { gSpell = before; }
+    explicit InSpell(void *spell, void *caster = nullptr) : before(gSpell) { gSpell = spell; gSpellCaster = caster; gSpellMade.clear(); }
+    ~InSpell() {  // only now the game has noted who cast it
+        if (!gSpellMade.empty()) hideSpell(gSpell);
+        gSpellMade.clear();
+        gSpell = before;
+    }
 };
 void *componentsOf(void *object) {
     bool inactive = true;
@@ -380,7 +390,7 @@ Kind kindOf(void *prefab, void *clone) {
     if (it != gKinds.end()) return it->second;
     static const char *known[] = {"Transform", "Animation", "MeshFilter", "MeshRenderer", "SkinnedMeshRenderer", "ParticleSystem",
                                   "ParticleSystemRenderer", "TrailRenderer", "VfxColorInitializer"};
-    Kind kind = {true, false};
+    Kind kind = {true, false, false, 0, nowSec()};
     void *all = componentsOf(clone);
     if (!all) kind.ok = false;
     for (uint32_t i = 0; all && i < at<uint32_t>(all, kArrLength); i++) {
@@ -390,6 +400,7 @@ Kind kindOf(void *prefab, void *clone) {
         for (const char *k : known) fits = fits || strcmp(k, name) == 0;
         if (!fits) { kind.ok = false; break; }
         if (strcmp(name, "VfxColorInitializer") == 0) kind.vfx = true;
+        if (strcmp(name, "TrailRenderer") == 0) kind.trails = true;
     }
     return gKinds[prefab] = kind;
 }
@@ -399,6 +410,21 @@ void dropIdle(size_t i, bool destroy) {
     gClones.erase(gIdle[i].native);
     gE.handleFree(gIdle[i].handle);
     gIdle.erase(gIdle.begin() + i);
+}
+// Effects used again and again are kept: up to twice as many of a kind, and for five minutes instead of one.
+bool oftenUsed(void *prefab) {
+    auto it = gKinds.find(prefab);
+    return it != gKinds.end() && it->second.reused >= 3;
+}
+size_t leastWanted() {  // the one to let go: the kind that was wanted longest ago, rarely used ones first
+    size_t worst = 0;
+    double when = 1e300;
+    for (size_t i = 0; i < gIdle.size(); i++) {
+        auto it = gKinds.find(gIdle[i].prefab);
+        const double last = (it != gKinds.end() ? it->second.last : 0) + (oftenUsed(gIdle[i].prefab) ? 240 : 0);
+        if (last < when) { when = last; worst = i; }
+    }
+    return worst;
 }
 void emptyEffects() {  // zone change or big clean-up: what the effects were made from may go now
     while (!gIdle.empty()) dropIdle(gIdle.size() - 1, true);
@@ -413,8 +439,8 @@ bool putAway(void *object) {
     const Kind kind = kindOf(it->second.prefab, object);
     size_t alike = 0;
     for (const Idle &i : gIdle) alike += i.prefab == it->second.prefab;
-    if (!kind.ok || !(it->second.scale > 0.0001f) || alike >= kIdleEach) { gClones.erase(it); return false; }
-    if (gIdle.size() >= kIdleAll) dropIdle(0, true);
+    if (!kind.ok || !(it->second.scale > 0.0001f) || alike >= (oftenUsed(it->second.prefab) ? 2 * kIdleEach : kIdleEach)) { gClones.erase(it); return false; }
+    if (gIdle.size() >= idleAll()) dropIdle(leastWanted(), true);
     it = gClones.find(native);
     if (it == gClones.end()) return false;
     it->second.vfx = kind.vfx;
@@ -425,9 +451,15 @@ bool putAway(void *object) {
 }
 void *(*orig_Clone)(void *, const void *) = nullptr;
 void *my_Clone(void *original, const void *method) {
-    if (!gSpell || !living(original) || gA.object_get_class(original) != gE.kGameObject) return orig_Clone(original, method);
+    if (!gSpell || !living(original) || gA.object_get_class(original) != gE.kGameObject) {
+        void *o = orig_Clone(original, method);
+        if (gWatchNew && !gSpell) newObject(original, o);
+        return o;
+    }
     void *prefab = at<void *>(original, gE.cached);
     const V4 tint = at<V4>(gSpell, oS.colour);
+    auto kind = gKinds.find(prefab);
+    if (kind != gKinds.end()) kind->second.last = nowSec();
     for (size_t i = gIdle.size(); i-- > 0;) {
         if (gIdle[i].prefab != prefab) continue;
         void *o = gE.handleTarget(gIdle[i].handle);
@@ -442,19 +474,22 @@ void *my_Clone(void *original, const void *method) {
         gE.setLocalRotation(to, gE.localRotation(from, nullptr), nullptr);
         gE.setLocalScale(to, gE.localScale(from, nullptr), nullptr);
         gE.setActive(o, true, nullptr);
-        if (gTrailClear) {
+        if (kind != gKinds.end()) kind->second.reused++;
+        if (gTrailClear && (kind == gKinds.end() || kind->second.trails)) {
             void *all = componentsOf(o);
             for (uint32_t n = 0; all && n < at<uint32_t>(all, kArrLength); n++) {
                 void *part = at<void *>(all, kArrData + n * sizeof(void *));
                 if (part && strcmp(gA.class_get_name(gA.object_get_class(part)), "TrailRenderer") == 0) invoke(gTrailClear, part);
             }
         }
+        gSpellMade.push_back(o);
         return o;
     }
     void *made = orig_Clone(original, method);
     if (living(made)) {
         if (gClones.size() > 4000) gClones.clear();
-        gClones[at<void *>(made, gE.cached)] = {prefab, {}, 1, false, false};
+        gClones[at<void *>(made, gE.cached)] = {prefab, {}, 1, false, false, kParticlesMobSpells};
+        gSpellMade.push_back(made);
     }
     return made;
 }
@@ -494,20 +529,21 @@ void (*orig_ProjectileDestroy)(void *, const void *) = nullptr;
 void my_ProjectileDestroy(void *self, const void *method) { putAwaySpell(self, oS.projectileObject); orig_ProjectileDestroy(self, method); }
 void (*orig_TargetedCtor)(void *, void *, void *, V4, int, int, void *, void *, void *, const void *) = nullptr;
 void my_TargetedCtor(void *self, void *game, void *part, V4 colour, int type, int id, void *a, void *b, void *c, const void *method) {
-    InSpell in(self);
+    InSpell in(self, a);
     orig_TargetedCtor(self, game, part, colour, type, id, a, b, c, method);
 }
 bool (*orig_TargetedUpdate)(void *, const void *) = nullptr;
 bool my_TargetedUpdate(void *self, const void *method) { InSpell in(self); return orig_TargetedUpdate(self, method); }
-// The two projectile constructors take different things: pass every word through as it came.
-using Words = void (*)(void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
-                       uint32_t, uint32_t, uint32_t, uint32_t);
-Words orig_Projectile1 = nullptr, orig_Projectile2 = nullptr;
-#define PASS_WORDS(NAME, ORIG) \
-void NAME(void *self, uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e, uint32_t f, uint32_t g, uint32_t h, uint32_t i, uint32_t j, \
-          uint32_t k, uint32_t l, uint32_t m, uint32_t n, uint32_t o) { InSpell in(self); ORIG(self, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o); }
-PASS_WORDS(my_Projectile1, orig_Projectile1)
-PASS_WORDS(my_Projectile2, orig_Projectile2)
+void (*orig_Projectile1)(void *, void *, V4, void *, void *, int, int, void *, float, const void *) = nullptr;  // a spell's
+void my_Projectile1(void *self, void *game, V4 colour, void *part, void *to, int type, int id, void *caster, float speed, const void *method) {
+    InSpell in(self, caster);
+    orig_Projectile1(self, game, colour, part, to, type, id, caster, speed, method);
+}
+void (*orig_Projectile2)(void *, void *, void *, void *, int, int, void *, float, const void *) = nullptr;  // a normal attack's
+void my_Projectile2(void *self, void *game, void *missile, void *to, int type, int id, void *caster, float speed, const void *method) {
+    InSpell in(self, caster);
+    orig_Projectile2(self, game, missile, to, type, id, caster, speed, method);
+}
 
 // ---- 3. bones that spells are attached to: remembered instead of searched ----------------------------------------
 struct BoneAt { void *controller, *items; int version, bone, index; };
@@ -1011,7 +1047,7 @@ void tickRewrites() {
     tickScenery();
     static double nextIdle = 0;
     if (due(nextIdle, 5.0))
-        for (size_t i = gIdle.size(); i-- > 0;) if (nowSec() - gIdle[i].since > 60) dropIdle(i, true);
+        for (size_t i = gIdle.size(); i-- > 0;) if (nowSec() - gIdle[i].since > (oftenUsed(gIdle[i].prefab) ? 300 : 60)) dropIdle(i, true);
 }
 
 void hookRewrites() {
@@ -1047,9 +1083,7 @@ void hookRewrites() {
         void *obj = findClassIn(core, ns, "Object");
         oS = {instOff(t, "m_col1"), instOff(t, "m_particleEmitter"), instOff(t, "m_spellObject"), instOff(p, "m_spellObject"), instOff(e, "m_EmitterObject")};
         gTrailClear = findMethod(findClassIn(core, ns, "TrailRenderer"), "Clear", 0);
-        void *c1 = nullptr, *c2 = nullptr, *it = nullptr;
-        while (const void *m = p ? gA.class_get_methods(p, &it) : nullptr)
-            if (strcmp(gA.method_get_name(m), ".ctor") == 0) (c1 ? c2 : c1) = codeOf(m);
+        void *c1 = codeOf(p, ".ctor", 8), *c2 = codeOf(p, ".ctor", 7);
         bool ok = t && p && e && l && obj && gTrailClear && c1 && c2 && oS.colour && oS.colour == instOff(p, "m_col1") && oS.emitter && oS.targetedObject &&
                   oS.projectileObject && oS.emitterObject;
         // scaling and tinting first: a reused effect must not get either twice. Putting away comes last.

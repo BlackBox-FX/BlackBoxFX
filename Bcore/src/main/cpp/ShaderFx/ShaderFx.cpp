@@ -2078,7 +2078,7 @@ bool runEarlyHaze(int fbo, int x, int y, int width, int height) {
         std::lock_guard<std::mutex> guard(zoneFogMutex);
         if (zoneFog.expires > start) f = zoneFog;
     }
-    if (f.mode != 1 || 0.299f * f.rgb[0] + 0.587f * f.rgb[1] + 0.114f * f.rgb[2] < 0.5f) return false;
+    if (!hazeFor(f)) return false;
     PerfScope perf(kPerfFog, kPerfDrawing);
     SavedState saved{};
     saved.save(2);

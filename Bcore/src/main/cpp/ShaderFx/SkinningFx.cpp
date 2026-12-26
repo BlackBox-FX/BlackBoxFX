@@ -2,6 +2,9 @@
 // Unity's own compute skinning is in the package: the player setting "mesh deformation" was left at 0 (processor). It is
 // set to 1 (graphics chip) here while the engine starts, before the first character is loaded. The engine itself still
 // decides: without compute support, or for a piece it can't handle, it keeps using the processor.
+// Setting 2 is the same work with up to five pieces of one kind in each job and all bones in one buffer. The engine
+// decides about that by itself as well (16 storage buffers, at least three pieces). "batch" in rewrites_off (config.txt)
+// goes back to 1, also while playing.
 // Anything but this exact engine build is left alone. gpu_skinning=0 in config.txt turns it off.
 #include "Common.h"
 
@@ -12,6 +15,7 @@
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <unistd.h>
+#include <zlib.h>
 
 #include "xdl.h"
 
@@ -40,10 +44,15 @@ constexpr Code kCode[] = {
 #if defined(__aarch64__)
 constexpr uint32_t kSettings = 0x1644908, kCapabilities = 0x16a3b40;  // where the getters look
 constexpr uint32_t kDeformation = 0x288, kCanSkin = 0x46c;
+constexpr uint32_t kCanBatch = 0xd40b58, kCanBatchCrc = 0x55f3d12e;  // "batches here?", the only one that asks for a 2
 #else
 constexpr uint32_t kSettings = 0x1082ba0, kCapabilities = 0x10b6600;
 constexpr uint32_t kDeformation = 0x1d8, kCanSkin = 0x3dc;
+constexpr uint32_t kCanBatch = 0x8850bc, kCanBatchCrc = 0x2550a716;
 #endif
+constexpr uint32_t kCanBatchSize = 0xac;
+std::atomic<uint32_t *> gSetting{nullptr};  // once it has been set here, and only if the engine knows how to batch
+uint32_t wantedSetting() { return config().batchOff.load(std::memory_order_relaxed) ? 1u : 2u; }
 
 bool readOwn(uintptr_t address, void *to, size_t size) {  // fails instead of crashing if it isn't there
     iovec local{to, size}, remote{(void *) address, size};
@@ -70,6 +79,8 @@ void *watch(void *) {
             return nullptr;
         }
     }
+    uint8_t code[kCanBatchSize];
+    const bool batches = readOwn(base + kCanBatch, code, sizeof code) && (uint32_t) crc32(0, code, sizeof code) == kCanBatchCrc;
     // The settings object is there a moment before its values are read from the game's files, so keep looking for a
     // while and set the value again if it was overwritten.
     int writes = 0;
@@ -80,8 +91,11 @@ void *watch(void *) {
         if (readOwn(base + kSettings, &settings, sizeof settings) && settings && readOwn(settings + kDeformation, &value, 4)) {
             if (value > 2) break;
             if (value == 0) {
-                __atomic_store_n((uint32_t *) (settings + kDeformation), 1u, __ATOMIC_RELEASE);
+                __atomic_store_n((uint32_t *) (settings + kDeformation), batches ? wantedSetting() : 1u, __ATOMIC_RELEASE);
+                if (batches) gSetting.store((uint32_t *) (settings + kDeformation), std::memory_order_release);
                 if (++writes == 1) until = nowSec() + 20;
+            } else if (batches && !gSetting.load(std::memory_order_relaxed)) {  // 1 or 2 from the start: skinningTick goes on from here
+                gSetting.store((uint32_t *) (settings + kDeformation), std::memory_order_release);
             }
         }
         uintptr_t caps = 0;
@@ -95,6 +109,13 @@ void *watch(void *) {
 }
 
 }  // namespace
+
+void skinningTick() {
+    uint32_t *setting = gSetting.load(std::memory_order_acquire);
+    if (!setting) return;
+    const uint32_t now = __atomic_load_n(setting, __ATOMIC_RELAXED), wanted = wantedSetting();
+    if (now != wanted && (now == 1 || now == 2)) __atomic_store_n(setting, wanted, __ATOMIC_RELEASE);
+}
 
 void startSkinningFix() {
     if (!config().gpuSkinning) {
@@ -110,6 +131,7 @@ void startSkinningFix() {
 
 namespace fx {
 void startSkinningFix() {}
+void skinningTick() {}
 }
 
 #endif

@@ -23,6 +23,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <linux/futex.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 
@@ -77,6 +78,9 @@ struct Api {
     void *(*object_get_class)(void *) = nullptr;
     void *(*object_new)(void *) = nullptr;
     void *(*gchandle_new)(void *, bool) = nullptr;
+    void *(*gchandle_weak)(void *, bool) = nullptr;
+    void *(*gchandle_target)(void *) = nullptr;
+    void (*gchandle_free)(void *) = nullptr;
     int64_t (*gc_get_used_size)() = nullptr;
     int32_t (*class_value_size)(void *, uint32_t *) = nullptr;
 };
@@ -125,6 +129,9 @@ bool loadApi(void *h) {
     load(h, "il2cpp_object_get_class", gA.object_get_class);
     load(h, "il2cpp_object_new", gA.object_new);
     load(h, "il2cpp_gchandle_new", gA.gchandle_new);
+    load(h, "il2cpp_gchandle_new_weakref", gA.gchandle_weak);
+    load(h, "il2cpp_gchandle_get_target", gA.gchandle_target);
+    load(h, "il2cpp_gchandle_free", gA.gchandle_free);
     load(h, "il2cpp_gc_get_used_size", gA.gc_get_used_size);
     load(h, "il2cpp_class_value_size", gA.class_value_size);
     return ok;
@@ -530,8 +537,7 @@ struct AddonApi {
     // selecting a party member from its frame: the game's own party widget does the selecting
     size_t sZone = 0, dZone = 0, pmServerId = 0;
     int selectDist = 0;                      // CommonValues.HW_PLAYER_MAX_SELECT_DISTANCE
-    void *pmType = nullptr;                  // typeof(Assets.Main.HUD.CUI_PartyMember)
-    const void *pmSelected = nullptr, *findAll = nullptr;  // CUI_PartyMember.PlayerSelected, Object.FindObjectsOfType
+    const void *pmSelected = nullptr;  // CUI_PartyMember.PlayerSelected
     size_t cData = 0, dName = 0;       // CCharacter.m_characterData -> CCharacterData.m_characterName
     size_t cTarget = 0, dHeight = 0;   // CCharacter.m_characterTarget, CCharacterData.m_baseHeight
     // the game's own name label: CCharacter.m_modelBase (CMD5_Model) -> m_floatyLabelTransform
@@ -687,14 +693,6 @@ void lookAddons() {
     if (void *kPm = findClass("CUI_PartyMember")) {
         gAd.pmServerId = instOff(kPm, "m_serverID");
         gAd.pmSelected = findMethod(kPm, "PlayerSelected", 0);
-        if (gA.class_get_type && gA.type_get_object) gAd.pmType = gA.type_get_object(gA.class_get_type(kPm));
-    }
-    if (void *kObj = findClassIn("UnityEngine.CoreModule.dll", "UnityEngine", "Object")) {
-        void *it = nullptr;  // FindObjectsOfType(System.Type) - the one-argument overload taking a Type
-        while (const void *m = gA.class_get_methods(kObj, &it)) {
-            if (strcmp(gA.method_get_name(m), "FindObjectsOfType") == 0 && gA.method_get_param_count(m) == 1 &&
-                typeName(gA.method_get_param(m, 0)) == "System.Type") { gAd.findAll = m; break; }
-        }
     }
     gAd.cData = instOff(kChar, "m_characterData");
     gAd.dName = instOff(kData, "m_characterName");
@@ -1902,6 +1900,34 @@ std::atomic<int> gSelectRequest{-1};
 std::string gSelectNote;  // "id|message" for the overlay, briefly
 double gSelectNoteAt = 0;
 
+// The entries of the game's own party list, noted as the game makes them.
+std::vector<void *> gPartyMade;  // weak handles
+bool gPartyNew = false;
+void (*orig_PartyAwake)(void *, const void *) = nullptr;
+void my_PartyAwake(void *self, const void *method) {
+    orig_PartyAwake(self, method);
+    gPartyMade.push_back(gA.gchandle_weak(self, false));
+    gPartyNew = true;
+}
+std::vector<void *> partyEntries() {
+    std::vector<void *> all;
+    for (size_t i = 0; i < gPartyMade.size();) {
+        void *w = gA.gchandle_target(gPartyMade[i]);
+        if (w && alive(w)) { all.push_back(w); i++; continue; }
+        gA.gchandle_free(gPartyMade[i]);
+        gPartyMade[i] = gPartyMade.back();
+        gPartyMade.pop_back();
+    }
+    return all;
+}
+void hookPartyList() {
+    void *k = findClass("CUI_PartyMember");
+    const void *m = k ? findMethod(k, "Awake", 0) : nullptr;
+    void *code = m ? *reinterpret_cast<void *const *>(m) : nullptr;
+    if (code && gA.gchandle_weak && gA.gchandle_target && gA.gchandle_free)
+        hookFunction(code, (void *) my_PartyAwake, (void **) &orig_PartyAwake, "CUI_PartyMember.Awake");
+}
+
 void handleSelectRequest(void *g) {
     int id = gSelectRequest.exchange(-1);
     if (id < 0 || !g) return;
@@ -1919,8 +1945,7 @@ void handleSelectRequest(void *g) {
         if (m && gAd.sId && at<int32_t>(m, gAd.sId) == id) member = m;
     }
     // Anyone near you, party member or not: the game's own selection of that player's model
-    // (CGame.SelectEntityWithIndex). Party members fall back to the game's party list below, which
-    // only works while that list is showing.
+    // (CGame.SelectEntityWithIndex). Party members fall back to the game's party list below.
     if (pl) {
         static const void *selectEntity = nullptr;
         static size_t modelCtrl = 0;
@@ -1973,13 +1998,9 @@ void handleSelectRequest(void *g) {
     float range = gAd.selectDist > 0 ? (float) gAd.selectDist : 30.0f;
     if (dx * dx + dz * dz > range * range) return note("Out of range");
     // the game's party widget for this member
-    if (!gAd.findAll || !gAd.pmType || !gAd.pmSelected) return note("Can't select");
-    void *args[1] = {gAd.pmType};
-    void *arr = invoke(gAd.findAll, nullptr, args);
-    int n = arr ? (int) at<uintptr_t>(arr, kArrLength) : 0;
-    for (int i = 0; i < n && i < 32; i++) {
-        void *w = at<void *>(arr, kArrData + (size_t) i * sizeof(void *));
-        if (w && alive(w) && gAd.pmServerId && at<int32_t>(w, gAd.pmServerId) == id) {
+    if (!gAd.pmSelected || !gAd.pmServerId) return note("Can't select");
+    for (void *w : partyEntries()) {
+        if (at<int32_t>(w, gAd.pmServerId) == id) {
             invoke(gAd.pmSelected, w);
             return;
         }
@@ -2402,41 +2423,25 @@ void iconTick(void *g) {
     nextWanted = nowSec() + 2;
 }
 
-// The game's own party list (CUI_PartyMember entries): hidden / shown again. Hidden ones can't be
-// found again by type, so the ones we hid are remembered.
-std::set<void *> gHiddenParty;
+// The game's own party list (CUI_PartyMember entries): hidden / shown again.
 void applyGameParty() {
     static const void *getGo = nullptr, *setActive = nullptr;
-    static bool looked = false;
+    static bool looked = false, hidden = false;
     if (!looked) {
         looked = true;
         if (void *k = findClassIn("UnityEngine.CoreModule.dll", "UnityEngine", "Component")) getGo = findMethod(k, "get_gameObject", 0);
         if (void *k = findClassIn("UnityEngine.CoreModule.dll", "UnityEngine", "GameObject")) setActive = findMethod(k, "SetActive", 1);
     }
-    if (!getGo || !setActive) return;
-    bool hide = config().addonHideGameParty.load();
-    if (hide && gAd.findAll && gAd.pmType) {
-        void *args[1] = {gAd.pmType};
-        void *arr = invoke(gAd.findAll, nullptr, args);
-        int n = arr ? (int) at<uintptr_t>(arr, kArrLength) : 0;
-        for (int i = 0; i < n && i < 32; i++) {
-            void *w = at<void *>(arr, kArrData + (size_t) i * sizeof(void *));
-            void *go = (w && alive(w)) ? invoke(getGo, w) : nullptr;
-            if (!go) continue;
-            bool off = false;
-            void *a[1] = {&off};
-            invoke(setActive, go, a);
-            gHiddenParty.insert(go);
-        }
-    } else if (!hide && !gHiddenParty.empty()) {
-        for (void *go : gHiddenParty) {
-            if (!alive(go)) continue;
-            bool on = true;
-            void *a[1] = {&on};
-            invoke(setActive, go, a);
-        }
-        gHiddenParty.clear();
+    const bool hide = config().addonHideGameParty.load();
+    if (!getGo || !setActive || (!hide && !hidden)) return;
+    for (void *w : partyEntries()) {
+        void *go = invoke(getGo, w);
+        if (!go) continue;
+        bool on = !hide;
+        void *a[1] = {&on};
+        invoke(setActive, go, a);
     }
+    hidden = hide;
 }
 
 void buildMeter() {
@@ -2814,7 +2819,7 @@ void addonsOnMainThread() {
     gAddonInCombat = pl && gAd.cCombat && at<bool>(pl, gAd.cCombat);
     if (config().addonNameplates) readPlates(g);
     static double nextGameParty = 0, nextEffects = 0, nextMeter = 0, nextParty = 0;
-    if (due(nextGameParty, 1.0)) applyGameParty();
+    if (due(nextGameParty, 1.0) || gPartyNew) { gPartyNew = false; applyGameParty(); }
     if (due(nextEffects, 5.0)) {
         loadGameEffects(g);  // once: every effect in the game -> the menu's effect lists
         if (config().addonPlatesMine || config().addonPlatesMineEnemies || config().addonPartyMine) refreshMyEffects(pl);
@@ -2896,6 +2901,7 @@ ZoneFog readZoneFog() {
     return f;
 }
 
+bool gHazeHere = false;  // game thread: this zone gets the even haze (runEarlyHaze)
 void refreshZoneFog() {
     ZoneFog f;
     if (config().zoneFogFix)
@@ -2904,16 +2910,19 @@ void refreshZoneFog() {
     std::lock_guard<std::mutex> guard(zoneFogMutex);
     zoneFog=f;
     zoneFogActive=f.mode!=0;
+    gHazeHere = hazeFor(f);
 }
 
 // ---- Unity tells us when the world is drawn -------------------------------------------------------
+// After such a call the engine sets up its whole drawing state again, so they are only there while something needs them.
 // Two command buffers on the game camera call onWorldCameraEvent on the render thread once per frame: before
 // the see-through things (early haze) and after everything (the effects). The menus and the dress-up screen have other cameras and keep the old detection.
 void attachRenderEvent() {
     static bool looked = false, broken = false;
-    static const void *ctor = nullptr, *issue = nullptr, *add = nullptr, *count = nullptr;
+    static const void *ctor = nullptr, *issue = nullptr, *add = nullptr, *remove = nullptr, *count = nullptr;
     static void *kBuffer = nullptr, *buffers[2] = {nullptr, nullptr}, *attachedTo = nullptr;
     static size_t oCam = 0;
+    static bool there[2] = {false, false};
     if (broken || !config().renderEvent || !config().hookDraws) return;
     const char *core = "UnityEngine.CoreModule.dll";
     if (!looked) {
@@ -2927,6 +2936,7 @@ void attachRenderEvent() {
         }
         if (kCam) {
             add = findMethod(kCam, "AddCommandBuffer", 2);
+            remove = findMethod(kCam, "RemoveCommandBuffer", 2);  // without it they stay
             count = findMethod(kCam, "get_commandBufferCount", 0);
         }
         if (!ctor || !issue || !add || !count || !oCam || !gA.object_new || !gA.gchandle_new) {
@@ -2941,7 +2951,11 @@ void attachRenderEvent() {
     void *boxed = gA.runtime_invoke(count, cam, nullptr, &exc);
     if (exc || !boxed) return;
     // Also re-attach when a new camera was created at the old one's address.
-    if (cam == attachedTo && *reinterpret_cast<int *>(gA.object_unbox(boxed)) > 0) return;
+    if (cam != attachedTo || *reinterpret_cast<int *>(gA.object_unbox(boxed)) == 0) there[0] = there[1] = false;
+    attachedTo = cam;
+    // The second one also ends what the first one starts (tAlphaPhase).
+    const bool haze = config().zoneFogFix && gHazeHere, wantedNow[2] = {haze || (config().enabled && config().hudExclude), haze};
+    if ((there[0] || !wantedNow[0]) && (there[1] || !wantedNow[1]) && (!remove || (there[0] == wantedNow[0] && there[1] == wantedNow[1]))) return;
     // UnityEngine.Rendering.CameraEvent: AfterEverything, BeforeForwardAlpha
     static const int when[2] = {20, 16}, ids[2] = {kEventWorldDone, kEventOpaqueDone};
     for (int i = 0; i < 2; i++) {
@@ -2960,15 +2974,16 @@ void attachRenderEvent() {
         buffers[i] = b;
     }
     for (int i = 0; i < 2 && !exc; i++) {
+        if (there[i] == wantedNow[i] || (there[i] && !remove)) continue;
         int event = when[i];
         void *args[2] = {&event, buffers[i]};
-        gA.runtime_invoke(add, cam, args, &exc);
+        gA.runtime_invoke(wantedNow[i] ? add : remove, cam, args, &exc);
+        there[i] = wantedNow[i];
     }
     if (exc) {
         broken = true;
         return;
     }
-    attachedTo = cam;
 }
 
 // ---- work the game does twice -------------------------------------------------------------------
@@ -3067,7 +3082,9 @@ void hookRepeats() {}
 #include "CpuRewriteFx.h"
 #include "RigidFx.h"
 #include "MergeFx.h"
+#include "HideFx.h"
 #include "JobsFx.h"
+#include "RestFx.h"
 #include "AnimFx.h"
 #include "GrabFx.h"
 #include "BalanceFx.h"
@@ -3081,8 +3098,10 @@ void my_CtrlUpdate(void *self, const void *method) {
     tickCpu();
     tickRigid();
     tickMerge();
+    tickHide();
     tickBlending();
     tickJobs();
+    tickRest();
 }
 
 // The loading screen asks for the clean-up of unused things twice: see tickLoadingScreen in CpuRewriteFx.h.
@@ -3161,11 +3180,13 @@ void *worldThread(void *) {
     hookCpu();
     hookRigid();
     hookMerge();
+    hookHide();
     hookBlending();
     hookGrabs();
     hookLoading();
     hookDamage();
     hookAggro();
+    hookPartyList();
     hookChat();
     if (config().worldTweaks) hookSceneryRange();
     hookUnloads();
@@ -3230,6 +3251,7 @@ void addonsChatFlags(const std::string &list) {
 void worldTick() {
     if (!gReadyForTicks.load()) return;
     coresGameThread();
+    skinningTick();
     static double nextLimits = nowSec() + 2, nextAttach = 0;
     // Sample independently of frame rate. A slow frame rate must not expire active fog.
     static double nextFog=0;

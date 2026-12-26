@@ -3,7 +3,7 @@
 // write the bones. Here that is three steps:
 //   gather    game thread: which curves, at what time, with what weight - copied, nothing is read from the engine later
 //   evaluate  helper threads: only reads the clips' keys, writes into the character's own buffers
-//   apply     game thread, in the engine's own order, through the engine's own setters
+//   apply     game thread, in the engine's own order; the bones are marked as moved once for each pose
 // The engine also remembers "where in the curve was I" inside the clip, which all characters share: those playing the same
 // clip push each other out and search again every time. Here each character has its own (the engine's function takes one).
 // Every character is still worked out in every frame, with the engine's own curve function. All poses are written before
@@ -46,6 +46,8 @@ struct {
     SetBone set[4] = {};
     Weigh weigh = nullptr;
     void (*changed)(char *) = nullptr;
+    void (*settle)(void *) = nullptr;     // waits for the engine's own jobs on a skeleton
+    const uint64_t *marks = nullptr;      // what a new position, rotation, size means: 3 for the bone itself, 3 for all below it
     float epsilon = 1e-5f;
     bool ready = false, broken = false, inside = false;  // inside the engine's animation step
     pid_t thread = 0;
@@ -104,9 +106,17 @@ Job gJobs[kPlaces];
 std::atomic<uint32_t> gJobsFirst{0}, gJobsEnd{0};
 constexpr int kMostHelpers = 2;
 std::atomic<int> gHelpers{2};    // how many of them take part (3 and 4 were no faster in a crowd: 0.0538, 0.0535, 0.0530 ms a pose)
-std::atomic<int> gJobsOpen{0};  // the helpers stay awake while this is 1
-pthread_mutex_t gJobsLock = PTHREAD_MUTEX_INITIALIZER;
-pthread_cond_t gJobsWake = PTHREAD_COND_INITIALIZER;
+std::atomic<int> gJobsOpen{0};  // 1 during the engine's animation step: a helper looks a moment longer before it sleeps
+std::atomic<int> gAsleep{0};
+constexpr int kLooks = 200;     // about 10 to 20 microseconds: waking a thread costs the game thread some of its own
+void sleepUntilJob(uint32_t seen) {  // goes on at once if gJobsEnd is not `seen` any more
+    gAsleep.fetch_add(1);
+    syscall(__NR_futex, &gJobsEnd, FUTEX_WAIT_PRIVATE, seen, nullptr, nullptr, 0);
+    gAsleep.fetch_sub(1);
+}
+void wakeHelpers(int howMany) {
+    if (gAsleep.load() > 0) syscall(__NR_futex, &gJobsEnd, FUTEX_WAKE_PRIVATE, howMany, nullptr, nullptr, 0);
+}
 
 bool takeJob(Job &j) {
     int waiting = 1;
@@ -120,16 +130,20 @@ void *poseHelper(void *number) {
     pthread_setname_np(pthread_self(), "PoseHelper");
     setpriority(PRIO_PROCESS, gettid(), -8);  // the game thread waits for these
     uint32_t next = 0;
+    int looks = 0;
     for (;;) {
-        const auto rest = [&] { return !gJobsOpen.load(std::memory_order_acquire) || mine >= gHelpers.load(std::memory_order_relaxed); };
-        if (rest()) {
-            pthread_mutex_lock(&gJobsLock);
-            while (rest()) pthread_cond_wait(&gJobsWake, &gJobsLock);
-            pthread_mutex_unlock(&gJobsLock);
-        }
+        if (mine >= gHelpers.load(std::memory_order_relaxed)) { sleepUntilJob(gJobsEnd.load()); continue; }
         const uint32_t first = gJobsFirst.load(std::memory_order_acquire), end = gJobsEnd.load(std::memory_order_acquire);
         if ((int32_t) (next - first) < 0 || (int32_t) (next - end) > 0) next = first;
-        if (next == end) { sched_yield(); continue; }
+        if (next == end) {
+            if (gJobsOpen.load(std::memory_order_acquire) && ++looks < kLooks) {
+#if defined(__arm__) || defined(__aarch64__)
+                __asm__ volatile("yield");
+#endif
+            } else { looks = 0; sleepUntilJob(end); }
+            continue;
+        }
+        looks = 0;
         takeJob(gJobs[next % kPlaces]);
         next++;
     }
@@ -153,13 +167,101 @@ void startPoseHelpers() {
 }
 
 // ---- apply: game thread
+// After every bone it writes, the engine goes through all bones below that one and marks them as moved, so a finger is marked
+// again for the hand, the arm, the shoulder and so on. Marking twice changes nothing: here a pose is written first and then
+// marked in one go through the skeleton.
+constexpr size_t kBonePlaceOf = AT(0x20, 0x38);  // the engine's shortcut to the two above, or 0
+constexpr size_t kBelow = AT(0x20, 0x28), kMarkedAll = AT(0x30, 0x40), kMarked = AT(0x38, 0x48), kAskedFor = AT(0x3c, 0x50), kNextBone = AT(0x50, 0x70);
+struct { std::vector<uint8_t> moved; std::vector<int32_t> bones; } gToMark;  // moved, by place: 1 position, 2 rotation
+
+float32x4_t lengthOne(float32x4_t v) {  // as the engine does it, to the last bit
+    const float32x4_t square = vmulq_f32(v, v);
+#if defined(__aarch64__)
+    const float32x4_t two = vpaddq_f32(square, square), all = vpaddq_f32(two, two);
+    const float32x4_t one = vdivq_f32(v, vsqrtq_f32(all));
+#else
+    float32x2_t sum = vpadd_f32(vget_low_f32(square), vget_high_f32(square));
+    sum = vpadd_f32(sum, sum);
+    const float32x4_t all = vcombine_f32(sum, sum);
+    float32x4_t e = vrsqrteq_f32(all);
+    e = vmulq_f32(e, vrsqrtsq_f32(vmulq_f32(e, all), e));
+    e = vmulq_f32(e, vrsqrtsq_f32(vmulq_f32(all, e), e));
+    const float32x4_t length = vbslq_f32(vceqq_f32(all, vdupq_n_f32(0)), all, vmulq_f32(all, e));
+    float a[4], b[4];
+    vst1q_f32(a, v);
+    vst1q_f32(b, length);
+    for (int k = 0; k < 4; k++) a[k] /= b[k];
+    const float32x4_t one = vld1q_f32(a);
+#endif
+    static const float none[4] = {0, 0, 0, 1};
+    return vbslq_f32(vcgtq_f32(all, vreinterpretq_f32_u32(vdupq_n_u32(0x0da24260))), one, vld1q_f32(none));
+}
+bool replaced(float *old, float32x4_t now) {
+    const uint32x4_t same = vceqq_f32(now, vld1q_f32(old));
+    vst1q_f32(old, now);
+    const uint32x2_t both = vand_u32(vget_low_u32(same), vget_high_u32(same));
+    return (vget_lane_u32(both, 0) & vget_lane_u32(both, 1)) != 0xffffffffu;
+}
+void markMoved(char *hierarchy) {
+    std::vector<int32_t> &bones = gToMark.bones;
+    if (bones.empty()) return;
+    const int32_t *below = *(const int32_t *const *) (hierarchy + kBelow), *next = *(const int32_t *const *) (hierarchy + kNextBone);
+    const uint64_t *asked = *(const uint64_t *const *) (hierarchy + kAskedFor), *m = gPoseFx.marks;
+    uint64_t *marked = *(uint64_t *const *) (hierarchy + kMarked), all = 0;
+    const uint64_t self[4] = {0, m[0] | m[3], m[1] | m[4], m[0] | m[3] | m[1] | m[4]}, under[2] = {m[3], m[3] | m[4]};
+    std::vector<uint8_t> &moved = gToMark.moved;
+    size_t left = bones.size();
+    while (left > 0) {
+        int32_t top = -1;  // the one with the most bones below it: nothing that is left lies above it
+        for (int32_t b : bones) if (moved[b] && (top < 0 || below[b] > below[top])) top = b;
+        if (top < 0) break;
+        int32_t until[2] = {-1, -1}, b = top;
+        for (int32_t i = 0, n = std::max(below[top], 1); ; b = next[b]) {
+            uint64_t what = (i <= until[0] ? under[0] : 0) | (i <= until[1] ? under[1] : 0);
+            const uint8_t is = (size_t) b < moved.size() ? moved[b] : 0;
+            if (is) {
+                what |= self[is];
+                for (int k = 0; k < 2; k++) if (is & 1 << k) until[k] = std::max(until[k], i + below[b] - 1);
+                moved[b] = 0;
+                left--;
+            }
+            if (what) {
+                what &= asked[b];
+                marked[b] |= what;
+                all |= what;
+            }
+            if (++i >= n || (left == 0 && i > until[0] && i > until[1])) break;
+        }
+    }
+    *(uint64_t *) (hierarchy + kMarkedAll) |= all;
+    bones.clear();
+}
 void writePose(const PoseWork &w) {
-    alignas(16) float v[4];
+    char *hierarchy = nullptr, *values = nullptr;
     for (size_t p = 0; p < w.poses.size(); p++) {
         const Pose &pose = w.poses[p];
-        memcpy(v, &w.out[p * 4], sizeof v);
-        gPoseFx.set[pose.kind](pose.bone, v, 0);
+        char *own = pose.bone + kBoneHierarchy, *used = *(char *const *) (pose.bone + kBonePlaceOf);
+        if (!gPoseFx.marks || pose.kind == 3 || (used && used != own)) {
+            alignas(16) float v[4];
+            memcpy(v, &w.out[p * 4], sizeof v);
+            gPoseFx.set[pose.kind](pose.bone, v, 0);
+            continue;
+        }
+        if (*(char *const *) own != hierarchy) {
+            if (hierarchy) markMoved(hierarchy);
+            hierarchy = *(char *const *) own;
+            gPoseFx.settle(&own);
+            values = *(char *const *) (hierarchy + 0x18);
+        }
+        const int32_t place = *(const int32_t *) (pose.bone + kBonePlace);
+        float *old = (float *) (values + (size_t) place * 48 + (pose.kind == 2 ? 16 : 0));
+        const float32x4_t v = vld1q_f32(&w.out[p * 4]);
+        if (!replaced(old, pose.kind == 2 ? lengthOne(v) : v)) continue;
+        if ((size_t) place >= gToMark.moved.size()) gToMark.moved.resize((size_t) place + 256, 0);
+        if (!gToMark.moved[place]) gToMark.bones.push_back(place);
+        gToMark.moved[place] |= pose.kind;
     }
+    if (hierarchy) markMoved(hierarchy);
 }
 const float *boneValues(const Pose &pose) {  // position, rotation, size: 4 numbers each
     const char *hierarchy = *(char *const *) (pose.bone + kBoneHierarchy);
@@ -342,14 +444,12 @@ bool spreadPose(char *animation, PoseWork &w, Track *tracks, int count, int play
     j.count = count;
     j.check = turn % 509 == 0;  // now and then the engine does one from the queue as well
     j.state.store(1, std::memory_order_release);
-    gJobsEnd.store(end + 1, std::memory_order_release);
+    gJobsEnd.store(end + 1);  // in order with gAsleep: either the helper sees the new end or it is seen sleeping here
     if (!gJobsOpen.load(std::memory_order_relaxed)) {
         startPoseHelpers();
-        pthread_mutex_lock(&gJobsLock);
         gJobsOpen.store(1, std::memory_order_release);
-        pthread_cond_broadcast(&gJobsWake);
-        pthread_mutex_unlock(&gJobsLock);
-    }
+        wakeHelpers(kMostHelpers);
+    } else if (gJobs[(end - 1) % kPlaces].state.load(std::memory_order_relaxed) == 1) wakeHelpers(1);  // the one before still waits as well
     return true;
 }
 
@@ -365,9 +465,16 @@ void hookPoses(uintptr_t base) {
 #else
         {0x530108, 0x8e, 0x49aa42f9}, {0x549a64, 0x1fe, 0x9630f590}, {0x549de0, 0x54, 0x68f04322}, {0x549c78, 0x24, 0x78203fc7}, {0x548680, 0x2b2, 0x3d0da486},
         {0x530810, 0x1ee, 0xa23127de}, {0x54b7b0, 0x30, 0x9808e9cd}, {0x8a3a28, 0x208, 0xbbf57f7f}, {0x8a3c3c, 0x2c4, 0x5fe22734}, {0x3d82e6, 0x2e, 0x04675ec3},
-        {0x3d85bc, 0x2e, 0x61006585}, {0x3d161c, 0x2e, 0xed18a439}, {0x5491ac, 0xd0, 0xe51bf079}};
+        {0x3d85bc, 0x2e, 0x61006585}, {0x3d8318, 0x174, 0x302b7a02}, {0x3d84b4, 0x108, 0xb31e1fc9}, {0x3d161c, 0x2e, 0xed18a439}, {0x5491ac, 0xd0, 0xe51bf079}};
     constexpr uint32_t kRotation = 0x8a3a28, kVector = 0x8a3c3c, kSetPosition = 0x3d161c + 1, kSetRotation = 0x3d82e6 + 1, kSetSize = 0x3d85bc + 1,  // the first two are ARM code, the others Thumb
                        kWeigh = 0x548680 + 1, kChanged = 0x549c78 + 1, kEpsilon = 0x106866c, kFireEvent = 0x54b7b0 + 1, kStep = 0x530108 + 1;
+#endif
+#if defined(__aarch64__)
+    constexpr struct { uint32_t at, size, crc; } kSettle = {0x75f180, 0x34, 0x4cd4d723};
+    constexpr uint32_t kMarks = 0x16a75d8;
+#else
+    constexpr struct { uint32_t at, size, crc; } kSettle = {0x3da1b6, 0x22, 0x13fc514d};
+    constexpr uint32_t kMarks = 0x10b8928;
 #endif
     bool ok = true;
     for (const auto &c : code) ok = ok && (uint32_t) crc32(0, (const Bytef *) (base + c.at), c.size) == c.crc;
@@ -380,6 +487,10 @@ void hookPoses(uintptr_t base) {
         gPoseFx.weigh = (Weigh) (base + kWeigh);
         gPoseFx.changed = (void (*)(char *)) (base + kChanged);
         gPoseFx.epsilon = **(const float *const *) (base + kEpsilon);
+        if ((uint32_t) crc32(0, (const Bytef *) (base + kSettle.at), kSettle.size) == kSettle.crc) {
+            gPoseFx.settle = (void (*)(void *)) (base + kSettle.at + AT(1, 0));
+            gPoseFx.marks = (const uint64_t *) (base + kMarks);
+        }
         // without the first one everything is worked out at once, so half of it is safe as well
         ok = hookFunction((void *) (base + kFireEvent), (void *) my_FireEvent, (void **) &orig_FireEvent, "animation events") &&
              hookFunction((void *) (base + kStep), (void *) my_AnimationStep, (void **) &orig_AnimationStep, "animation step");
