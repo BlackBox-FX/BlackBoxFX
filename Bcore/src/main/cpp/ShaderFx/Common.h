@@ -276,7 +276,22 @@ unsigned textureStorageGeneration();
 // framebuffer. Always 0 when that can't be seen (hooks off).
 unsigned renderTargetGeneration();
 
+// Smaller sizes for textures that come without them (MipFx.cpp); called by whoever holds the hook.
+void *rtOrigTexStorage2D();  // null: storage calls are not seen
+void installMips(bool storageSeen);
+int mipsStorage(unsigned target, int levels, unsigned internal, int w, int h, bool screenSized);
+void mipsUploaded(unsigned target, int level, int x, int y, int w, int h, int size, const void *data);
+void mipsCopied(unsigned to, unsigned target, int level, int w, int h);
+void mipsDeleted(int n, const unsigned *textures);
+void mipsAttached(unsigned texture);
+bool mipsKeep(unsigned texture);
+void mipsFlush();
+// The full size of a texture into a new buffer, as RGBA. False: it can't be read.
+bool readTexture(unsigned texture, int w, int h, bool srgb, unsigned &buffer);
+
 bool lowMemoryDevice();       // under 4 GB (TextureDiet.cpp)
+bool dietSeesUploads();       // compressed uploads and deletions are passed on from there
+bool dietSeesCopies();
 void installTextureDiet();
 void dietStorage(unsigned target, int &levels, unsigned format, int &w, int &h);
 void setRenderHooksBusy(bool busy);

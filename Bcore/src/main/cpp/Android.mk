@@ -68,6 +68,7 @@ LOCAL_SRC_FILES := ShaderFx/ShaderFx.cpp \
     ShaderFx/RenderTargetFx.cpp \
     ShaderFx/UnityFx.cpp \
     ShaderFx/TextureDiet.cpp \
+    ShaderFx/MipFx.cpp \
     ShaderFx/BigFileFx.cpp \
     ShaderFx/SkinningFx.cpp \
     ShaderFx/ParallelFx.cpp \

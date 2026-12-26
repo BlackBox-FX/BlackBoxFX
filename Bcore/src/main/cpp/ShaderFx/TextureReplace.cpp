@@ -458,6 +458,8 @@ void materialize(GLuint tex, GLenum target) {
         levels = fullMipCount(s.width, s.height);  // room for the chain we generate after uploads
         std::lock_guard<std::mutex> g(gLock);
         texStates()[tex].autoMip = true;
+    } else {
+        levels = mipsStorage(target, levels, s.internal, s.width, s.height, false);  // compressed: MipFx.cpp
     }
     Guard guard;
     reinterpret_cast<TexStorageFn>(rtOrigTexStorage2D())(target, levels, s.internal, s.width, s.height);
@@ -735,6 +737,7 @@ void my_glCompressedTexSubImage2D(GLenum target, GLint level, GLint x, GLint y, 
         materialize(tex, target);
     }
     orig_glCompressedTexSubImage2D(target, level, x, y, w, h, format, size, data);
+    mipsUploaded(target, level, x, y, w, h, size, data);
 }
 
 void my_glTexSubImage2D(GLenum target, GLint level, GLint x, GLint y, GLsizei w, GLsizei h, GLenum format,
@@ -780,6 +783,7 @@ void my_glDeleteTextures(GLsizei n, const GLuint *textures) {
             for (GLsizei i = 0; i < n; i++) v.erase(std::remove(v.begin(), v.end(), textures[i]), v.end());
         }
     }
+    mipsDeleted(n, textures);
     orig_glDeleteTextures(n, textures);
 }
 

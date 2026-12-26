@@ -67,6 +67,7 @@ void my_CompressedSub(GLenum target, GLint level, GLint x, GLint y, GLsizei w, G
     const int skipped = target == GL_TEXTURE_2D ? skippedFor(boundTexture()) : 0;
     if (level < skipped) return;
     orig_CompressedSub(target, level - skipped, x, y, w, h, format, size, data);
+    if (!skipped) mipsUploaded(target, level, x, y, w, h, size, data);
 }
 
 void my_Delete(GLsizei n, const GLuint *textures) {
@@ -74,6 +75,7 @@ void my_Delete(GLsizei n, const GLuint *textures) {
         std::lock_guard<std::mutex> g(gLock);
         for (GLsizei i = 0; i < n; i++) gSlim.erase(textures[i]);
     }
+    mipsDeleted(n, textures);
     orig_Delete(n, textures);
 }
 
@@ -82,6 +84,7 @@ void my_CopyImage(GLuint from, GLenum fromTarget, GLint fromLevel, GLint fx, GLi
     const int a = skippedFor(from), b = skippedFor(to);
     if (fromLevel < a || toLevel < b) return;
     orig_CopyImage(from, fromTarget, fromLevel - a, fx, fy, fz, to, toTarget, toLevel - b, tx, ty, tz, w, h, d);
+    if (!b) mipsCopied(to, toTarget, toLevel, w, h);
 }
 
 void (*orig_BufferData)(GLenum, GLsizeiptr, const void *, GLenum) = nullptr;
@@ -119,7 +122,9 @@ void dietStorage(unsigned target, int &levels, unsigned format, int &w, int &h) 
     }
 }
 
-static bool gSeesBuffers = false;
+static bool gSeesBuffers = false, gSeesCopies = false;
+bool dietSeesUploads() { return gOn; }
+bool dietSeesCopies() { return gSeesCopies; }
 bool dietSeesBuffers() { return gSeesBuffers; }  // new contents and deletions are passed on from here
 
 void installTextureDiet() {
@@ -142,7 +147,7 @@ void installTextureDiet() {
     // Needed for a correct picture; if texture replacement already has the upload call, stay off.
     const bool ok = hook("glCompressedTexSubImage2D", (void *) my_CompressedSub, (void **) &orig_CompressedSub) &&
                     hook("glDeleteTextures", (void *) my_Delete, (void **) &orig_Delete);
-    hook("glCopyImageSubData", (void *) my_CopyImage, (void **) &orig_CopyImage);
+    gSeesCopies = hook("glCopyImageSubData", (void *) my_CopyImage, (void **) &orig_CopyImage);
     if (hook("glDeleteBuffers", (void *) my_DeleteBuffers, (void **) &orig_DeleteBuffers)) {
         gSeesBuffers = hook("glBufferData", (void *) my_BufferData, (void **) &orig_BufferData);
     }

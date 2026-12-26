@@ -2013,6 +2013,9 @@ void onSwap() {
         texReplaceFlushMips();  // mipmaps for textures the game rendered into this frame
         setRenderHooksBusy(false);
     }
+    setRenderHooksBusy(true);
+    mipsFlush();
+    setRenderHooksBusy(false);
     if (!gFx.processedThisFrame) {
         EGLint width = 0, height = 0;
         EGLDisplay display = eglGetCurrentDisplay();
@@ -2044,6 +2047,65 @@ EGLBoolean my_eglSwapBuffersWithDamageKHR(EGLDisplay display, EGLSurface surface
     return result;
 }
 
+}
+
+// For MipFx.cpp: textures can't be read directly, so it is drawn once, pixel for pixel, and that is read.
+bool readTexture(unsigned texture, int w, int h, bool srgb, unsigned &buffer) {
+    static EGLContext context = EGL_NO_CONTEXT;
+    static GLuint program = 0, vao = 0;
+    if (context != eglGetCurrentContext()) {
+        context = eglGetCurrentContext();
+        program = vao = 0;
+        std::string error;
+        const GLuint vs = compile(GL_VERTEX_SHADER, "#version 300 es\nvoid main() { gl_Position = vec4(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0, 0.0, 1.0); }", error);
+        const GLuint fs = compile(GL_FRAGMENT_SHADER, "#version 300 es\nprecision highp float;\nuniform highp sampler2D uTex;\nout vec4 c;\nvoid main() { c = texelFetch(uTex, ivec2(gl_FragCoord.xy), 0); }", error);
+        GLint linked = 0;
+        if (vs && fs) {
+            program = glCreateProgram();
+            glAttachShader(program, vs);
+            glAttachShader(program, fs);
+            glLinkProgram(program);
+            glGetProgramiv(program, GL_LINK_STATUS, &linked);
+        }
+        glDeleteShader(vs);
+        glDeleteShader(fs);
+        if (!linked) { glDeleteProgram(program); program = 0; }
+        glGenVertexArrays(1, &vao);
+    }
+    if (!program) return false;
+    SavedState saved{};
+    saved.save(1);
+    GLint renderbuffer = 0, packBuffer = 0, pack[4];
+    static constexpr GLenum kPack[] = {GL_PACK_ALIGNMENT, GL_PACK_ROW_LENGTH, GL_PACK_SKIP_PIXELS, GL_PACK_SKIP_ROWS};
+    glGetIntegerv(GL_RENDERBUFFER_BINDING, &renderbuffer);
+    glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &packBuffer);
+    for (int i = 0; i < 4; i++) { glGetIntegerv(kPack[i], &pack[i]); glPixelStorei(kPack[i], i ? 0 : 4); }
+    GLuint fbo = 0, target = 0;
+    glGenRenderbuffers(1, &target);
+    glBindRenderbuffer(GL_RENDERBUFFER, target);
+    glRenderbufferStorage(GL_RENDERBUFFER, srgb ? GL_SRGB8_ALPHA8 : GL_RGBA8, w, h);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, target);
+    const bool good = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    if (good) {
+        glViewport(0, 0, w, h);
+        glUseProgram(program);
+        glBindTexture(GL_TEXTURE_2D, texture);  // save() left unit 0 active
+        glBindVertexArray(vao);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glGenBuffers(1, &buffer);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, buffer);
+        glBufferData(GL_PIXEL_PACK_BUFFER, (GLsizeiptr) w * h * 4, nullptr, GL_STREAM_READ);
+        glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    }
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, packBuffer);
+    for (int i = 0; i < 4; i++) glPixelStorei(kPack[i], pack[i]);
+    glBindRenderbuffer(GL_RENDERBUFFER, renderbuffer);
+    saved.restore();
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteRenderbuffers(1, &target);
+    return good;
 }
 
 bool earlyHazeWorking() {
@@ -2327,6 +2389,7 @@ __attribute__((constructor)) static void shaderfx_init() {
         fx::installRenderTargetHooks();     // also carries the texture-upload hooks
         fx::installTextureReplaceHooks();  // needs the render-target hooks above
         fx::installTextureDiet();
+        fx::installMips(fx::rtOrigTexStorage2D() != nullptr);
         if (fx::config().hookDraws) fx::installRenderHooks();
         fx::startUnityTweaks();
         fx::startDetectorHooks();  // game anti-cheat detector hooks

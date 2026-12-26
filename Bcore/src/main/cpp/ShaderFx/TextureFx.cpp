@@ -49,13 +49,13 @@ bool isMipmapFilter(GLint f) {
     return f == GL_LINEAR_MIPMAP_NEAREST || f == GL_LINEAR_MIPMAP_LINEAR;
 }
 
-// Replaced (HD) textures always have a full mip chain; don't let the game switch it off.
+// Replaced (HD) textures and those of MipFx.cpp have more sizes than the game knows; don't let it switch them off.
 bool keepMipsOnBound(GLenum target, GLenum pname) {
-    if (target != GL_TEXTURE_2D || !textureReplaceActive()) return false;
+    if (target != GL_TEXTURE_2D || (!textureReplaceActive() && !config().textureAutoMips)) return false;
     if (pname != GL_TEXTURE_MIN_FILTER && pname != GL_TEXTURE_MAX_LEVEL) return false;
     GLint t = 0;
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &t);
-    return texReplaceIsReplaced((unsigned int) t);
+    return texReplaceIsReplaced((unsigned int) t) || mipsKeep((unsigned int) t);
 }
 
 void my_glTexParameteri(GLenum target, GLenum pname, GLint param) {
@@ -71,7 +71,7 @@ void my_glTexParameteri(GLenum target, GLenum pname, GLint param) {
         if (a > 1 && orig_glTexParameterf) orig_glTexParameterf(target, GL_TEXTURE_MAX_ANISOTROPY_EXT, a);
         return;
     }
-    if (pname == GL_TEXTURE_MAX_ANISOTROPY_EXT) {
+    if (pname == GL_TEXTURE_MAX_ANISOTROPY_EXT && !renderHooksBusy()) {
         param = std::max(param, (GLint) wantedAniso());
     }
     orig_glTexParameteri(target, pname, param);
@@ -85,7 +85,7 @@ void my_glTexParameterf(GLenum target, GLenum pname, GLfloat param) {
         return;
     }
     if (pname == GL_TEXTURE_MAX_ANISOTROPY_EXT) {
-        param = std::max(param, wantedAniso());
+        if (!renderHooksBusy()) param = std::max(param, wantedAniso());
     } else if (pname == GL_TEXTURE_MIN_FILTER && isMipmapFilter((GLint) param)) {
         if (orig_glTexParameteri) {
             my_glTexParameteri(target, pname, (GLint) param);
@@ -135,7 +135,7 @@ void hookAll(const char *name, void *replacement, void **orig, int &spare) {
 }
 
 void installTextureHooks() {
-    if (config().anisotropy <= 1 && !config().trilinear) {
+    if (config().anisotropy <= 1 && !config().trilinear && !config().textureAutoMips) {
         return;
     }
     int spare = 0;

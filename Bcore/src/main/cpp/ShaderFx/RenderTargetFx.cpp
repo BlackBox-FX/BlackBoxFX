@@ -45,7 +45,9 @@ bool active() {
     return gRtEnabled && !renderHooksBusy() && isUnityThread();
 }
 
-bool want32Bit() { return config().enabled && config().colorDepth >= 24; }  // effects off: the game's own picture
+// Also with the effects off: the game makes its picture once, at the start, and in 16 bits it is dithered. Effects that
+// are switched on later would sharpen that pattern into a grid over everything. Little memory: only with the effects.
+bool want32Bit() { return (config().enabled || !lowMemoryDevice()) && config().colorDepth >= 24; }
 
 int wantedSamples() {
     int s = config().enabled ? config().msaa.load() : 0;
@@ -98,6 +100,7 @@ void my_glTexStorage2D(GLenum target, GLsizei levels, GLenum internal, GLsizei w
         return;  // storage deferred until the texture's data arrives (TextureReplace.cpp)
     }
     dietStorage(target, levels, internal, w, h);
+    levels = mipsStorage(target, levels, internal, w, h, screenSized(w, h));
     orig_glTexStorage2D(target, levels, internal, w, h);
 }
 
@@ -224,6 +227,7 @@ void my_glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarge
         if (attachment == GL_COLOR_ATTACHMENT0) texReplaceOnAttach(boundFbo(target), texture, 0, 0);
         else texReplaceMaterialize(texture);
     }
+    if (textarget == GL_TEXTURE_2D && texture) mipsAttached(texture);
     if (!active() || config().msaa <= 1 || texture == 0 || textarget != GL_TEXTURE_2D || level != 0) {
         orig_glFramebufferTexture2D(target, attachment, textarget, texture, level);
         return;
@@ -323,7 +327,7 @@ void *rtOrigTexImage2D() { return (void *) orig_glTexImage2D; }
 void installRenderTargetHooks() {
     gRtEnabled = config().hookRenderTargets && (config().colorDepth >= 24 || config().msaa > 1);
     bool textures = config().textureReplace.load();
-    if (!gRtEnabled && !textures && !lowMemoryDevice()) return;
+    if (!gRtEnabled && !textures && !lowMemoryDevice() && !config().textureAutoMips) return;
     int spare = 0;
     // Texture uploads go through these two hooks for texture replacement as well.
     hookAll("glTexStorage2D", (void *) my_glTexStorage2D, (void **) &orig_glTexStorage2D, spare);
