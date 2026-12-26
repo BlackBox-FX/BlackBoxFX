@@ -6,7 +6,10 @@
 // Costs nothing while everything is shown. Included by WorldFx.cpp after MergeFx.h.
 #if defined(__arm__) || defined(__aarch64__)
 
-struct HiddenPart { void *renderer, *system; int group; bool drawn, awake, loops; };  // the first two are weak handles
+// Systems hanging below one another are one effect for the engine: "play on awake" set on one is set on all of them. So
+// it is read once, before the first part is switched off, and kept for all.
+struct HiddenEffect { void *native, *top; bool awake; int parts; };  // the topmost system, top is a weak handle
+struct HiddenPart { void *renderer, *system; int group; bool drawn, loops; HiddenEffect *effect; };  // the first two are weak handles
 struct Bare { void *handle; int group; };
 struct {
     bool ok = false, hide[kParticleGroups] = {};
@@ -29,6 +32,7 @@ struct {
     int gear = -1;                                   // whose gear effects are being attached
     bool leftOut = false, scan = false;
     std::unordered_map<void *, HiddenPart> off;      // the engine's renderer -> what was switched off
+    std::unordered_map<void *, HiddenEffect *> effects;  // the engine's topmost system -> effects with parts in "off"
     std::unordered_map<void *, Bare> bare;           // CMD5_ModelController -> characters with gear effects left out
     std::unordered_map<void *, bool> cosmetic;       // CParticleTemplate -> nothing but particles
     std::unordered_map<void *, bool> glittering;     // what objects are copied from -> has particles
@@ -39,10 +43,29 @@ struct {
 void freePart(const HiddenPart &p) {
     gE.handleFree(p.renderer);
     if (p.system) gE.handleFree(p.system);
+    HiddenEffect *e = p.effect;
+    if (!e || --e->parts) return;
+    auto it = gHd.effects.find(e->native);
+    if (it != gHd.effects.end() && it->second == e) gHd.effects.erase(it);
+    gE.handleFree(e->top);
+    delete e;
 }
 void *partOf(void *object, void *type) {
     void *args[] = {type}, *c = type && living(object) ? invoke(gHd.component, object, args) : nullptr;
     return living(c) ? c : nullptr;
+}
+HiddenEffect *effectOf(void *system) {
+    void *top = system, *t = gE.componentTransform(system, nullptr);
+    while (living(t = gE.parentOf(t, nullptr))) {
+        void *above = partOf(gHd.objectOf(t, nullptr), gHd.systemType);
+        if (!above) break;
+        top = above;
+    }
+    HiddenEffect *&e = gHd.effects[at<void *>(top, gE.cached)];
+    if (!e || gE.handleTarget(e->top) != top)        // none yet, or the address was used again: its old parts free the old one
+        e = new HiddenEffect{at<void *>(top, gE.cached), gE.weakHandle(top, false), gHd.awake(system, nullptr), 0};
+    e->parts++;
+    return e;
 }
 bool endsItself(void *transform) {  // it is removed once its particles are gone: must run to its end
     for (int i = 0; gHd.destroyerType && i < 16 && living(transform); i++, transform = gE.parentOf(transform, nullptr))
@@ -68,11 +91,11 @@ void hidePart(void *renderer, int group) {
     }
     const bool particles = gA.object_get_class(renderer) == gHd.particle;
     if (!drawn && !particles) return;                // off by the game's own choice
-    HiddenPart p = {gE.weakHandle(renderer, false), nullptr, group, drawn, false, false};
+    HiddenPart p = {gE.weakHandle(renderer, false), nullptr, group, drawn, false, nullptr};
     void *system = particles ? partOf(gHd.objectOf(renderer, nullptr), gHd.systemType) : nullptr;
     if (system && !endsItself(gE.componentTransform(renderer, nullptr))) {
         p.system = gE.weakHandle(system, false);
-        p.awake = gHd.awake(system, nullptr);
+        p.effect = effectOf(system);
         p.loops = gHd.loops(system, nullptr);
         gHd.setAwake(system, false, nullptr);        // or it starts again when the game shows its object again
         gHd.pause(system, false, nullptr);
@@ -85,8 +108,8 @@ void showPart(const HiddenPart &p, bool fromStart) {
     void *renderer = gE.handleTarget(p.renderer), *system = p.system ? gE.handleTarget(p.system) : nullptr;
     if (living(renderer) && p.drawn) gHd.enable(renderer, true, nullptr);
     if (living(system)) {
-        gHd.setAwake(system, p.awake, nullptr);
-        if (p.awake && (p.loops || fromStart) && gE.activeInHierarchy(gHd.objectOf(system, nullptr), nullptr)) gHd.play(system, false, nullptr);
+        gHd.setAwake(system, p.effect->awake, nullptr);
+        if (p.effect->awake && (p.loops || fromStart) && gE.activeInHierarchy(gHd.objectOf(system, nullptr), nullptr)) gHd.play(system, false, nullptr);
     }
     freePart(p);
 }
